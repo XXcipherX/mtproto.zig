@@ -46,20 +46,16 @@ def build_client_hello(hostname: str) -> bytes:
         + host_bytes
     )
 
-    # Remaining extensions (after SNI)
+    # Both extensions wrap a 16-bit-length vector in extension_data.
+    groups = bytes.fromhex("001d 0017")
+    signature_schemes = bytes.fromhex("0403 0804 0401 0201")
+    groups_ext = struct.pack("!HHH", 0x000A, 2 + len(groups), len(groups)) + groups
+    sig_ext = (
+        struct.pack("!HHH", 0x000D, 2 + len(signature_schemes), len(signature_schemes))
+        + signature_schemes
+    )
+
     remaining_exts = bytes.fromhex(
-        # supported_groups
-        "000a"
-        "0004"
-        "001d"
-        "0017"
-        # signature_algorithms
-        "000d"
-        "0008"
-        "0403"
-        "0804"
-        "0401"
-        "0201"
         # supported_versions
         "002b"
         "0003"
@@ -74,7 +70,7 @@ def build_client_hello(hostname: str) -> bytes:
         "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254"
     )
 
-    extensions = sni_ext + remaining_exts
+    extensions = sni_ext + groups_ext + sig_ext + remaining_exts
     extensions_block = struct.pack("!H", len(extensions)) + extensions
 
     # ClientHello body (after Handshake header)
