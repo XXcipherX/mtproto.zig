@@ -78,6 +78,8 @@ HTTP pipeline regressions count one compaction for 128 requests, check every
 queued response and incomplete-head continuation, stop at Connection: close,
 and exercise authenticated upgrade with complete and partial WebSocket bytes
 already following its head. Upgrade runs one HTTP and one WebSocket compaction.
+A large queued response pauses the next request, which resumes on a write event
+without another socket read.
 
 WEB byte-list regressions force remap failure and count fewer than 32 allocations
 for 65536 single-byte fragment appends, check copied bytes and retained capacity,

@@ -117,8 +117,8 @@ const carrier_queue_limit: usize = 8 * 1024 * 1024;
 /// this means the proxy is wedged and the stream is better off dead.
 const backend_queue_limit: usize = frame.initial_stream_window + 256;
 
-/// Cap on an HTTP connection's response queue. Every response we emit is a few KiB.
-const http_queue_limit: usize = 256 * 1024;
+/// Pause pipelined requests while a large response is still queued.
+const http_high_water: usize = 256 * 1024;
 
 /// Recently-closed stream ids we tolerate late frames for, mirroring tdesktop's own
 /// retention: an ordinary cross-direction close race must not fail unrelated streams.
@@ -351,6 +351,10 @@ const Conn = struct {
 
     fn deadlineExpired(self: *const Conn, now: i64) bool {
         return self.deadline_ms != 0 and now >= self.deadline_ms;
+    }
+
+    fn httpCanRead(self: *const Conn) bool {
+        return !self.close_after_flush and self.out.total_len <= http_high_water;
     }
 };
 
@@ -1014,7 +1018,7 @@ pub const Relay = struct {
 
     fn syncConn(self: *Relay, conn: *Conn) void {
         switch (conn.kind) {
-            .http => self.sync(conn, !conn.close_after_flush, !conn.out.isEmpty()),
+            .http => self.sync(conn, conn.httpCanRead(), !conn.out.isEmpty()),
             .websocket => self.sync(conn, !conn.close_after_flush, !conn.out.isEmpty()),
             .backend => {
                 const state = self.backendReadState(conn);
@@ -1092,6 +1096,15 @@ pub const Relay = struct {
             self.closeConn(conn, "flushed and closing");
             return;
         }
+        if (conn.kind == .http) {
+            if (conn.out.total_len < before) conn.deadline_ms = nowMs() + http_idle_timeout_ms;
+            if (before > http_high_water and conn.httpCanRead() and conn.in.items.len != 0) {
+                // Complete requests from the last read have no epoll event of their own.
+                self.accountConn(conn);
+                self.processHttpBuffer(conn);
+                if (!self.alive(fd)) return;
+            }
+        }
         // A carrier that was above the high-water mark parked every backend feeding it.
         // Nothing else would ever wake them, because their own sockets are quiet.
         if (conn.kind == .websocket and before >= carrier_high_water and conn.out.total_len < carrier_high_water) {
@@ -1126,13 +1139,18 @@ pub const Relay = struct {
     // ── HTTP ──────────────────────────────────────────────────────────────────
 
     fn onHttpReadable(self: *Relay, conn: *Conn) void {
+        if (!conn.httpCanRead()) return;
         const n = queue_io.readFd(conn.fd, &self.read_buf, self.io_budget) catch |err| {
             if (err == error.WouldBlock) return;
             self.closeConn(conn, "http read error");
             return;
         };
         if (n == 0) {
-            self.closeConn(conn, "client closed");
+            if (conn.out.isEmpty()) {
+                self.closeConn(conn, "client closed");
+            } else {
+                conn.close_after_flush = true;
+            }
             return;
         }
         self.appendInput(conn, self.read_buf[0..n], false) catch |err| {
@@ -1149,7 +1167,7 @@ pub const Relay = struct {
             dropFront(&conn.in, used);
             self.accountConn(conn);
         };
-        while (http.headEnd(conn.in.items[used..]) != null) {
+        while (conn.httpCanRead() and http.headEnd(conn.in.items[used..]) != null) {
             const request = http.parse(conn.in.items[used..]) catch |err| {
                 self.respondStatus(conn, if (err == error.HeadTooLarge) "431 Request Header Fields Too Large" else "400 Bad Request");
                 return;
@@ -1169,10 +1187,11 @@ pub const Relay = struct {
                 if (conn.in.items.len > 0) self.processWsBuffer(conn);
                 return;
             }
-            if (conn.close_after_flush) return;
             conn.deadline_ms = nowMs() + http_idle_timeout_ms;
         }
-        if (conn.in.items.len - used >= http.max_head_bytes) self.respondStatus(conn, "431 Request Header Fields Too Large");
+        if (conn.httpCanRead() and conn.in.items.len - used >= http.max_head_bytes) {
+            self.respondStatus(conn, "431 Request Header Fields Too Large");
+        }
     }
 
     fn serve(self: *Relay, conn: *Conn, request: *const http.Request) void {
@@ -1344,10 +1363,6 @@ pub const Relay = struct {
             self.closeConn(conn, "response too large");
             return;
         };
-        if (conn.out.total_len > http_queue_limit) {
-            self.closeConn(conn, "response queue limit exceeded");
-            return;
-        }
         conn.close_after_flush = !keep_alive;
         const payload = if (head_only) "" else body;
         const drained = self.writePair(conn, writer.buffered(), payload) catch |err| {
@@ -3673,6 +3688,56 @@ test "HTTP pipeline compacts once and keeps an incomplete head and close suffix"
     try std.testing.expect(conn.close_after_flush);
     try std.testing.expectEqualStrings(request, conn.in.items);
     try std.testing.expectEqual(@as(usize, 1), compactions_for_test);
+}
+
+test "HTTP resumes a buffered request after a large response drains below its watermark" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var fds: [2]posix.fd_t = undefined;
+    const rc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0, &fds);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    defer closeFd(fds[1]);
+    var conn_owned = false;
+    defer if (!conn_owned) closeFd(fds[0]);
+    var relay = testRelay(allocator, 1024 * 1024);
+    relay.epoll_fd = try socket_utils.epollCreate();
+    defer closeFd(relay.epoll_fd);
+    defer relay.conns.deinit(allocator);
+    defer relay.pending_close.deinit(allocator);
+    defer relay.pending_free.deinit(allocator);
+    const conn = try relay.createConn(fds[0], .http, net_helpers.ip4(.{ 127, 0, 0, 1 }, 0));
+    conn_owned = true;
+    relay.http_count = 1;
+    defer {
+        if (relay.alive(fds[0])) relay.closeConn(conn, "test cleanup");
+        relay.drainPendingCloses();
+    }
+
+    const body = try allocator.alloc(u8, http_high_water + 1);
+    defer allocator.free(body);
+    @memset(body, 'a');
+    var blocked: queue_io.IoBudget = .{ .bytes_remaining = 0 };
+    relay.io_budget = &blocked;
+    relay.respondPage(conn, "200 OK", "", body, true, false);
+    relay.io_budget = null;
+    try std.testing.expect(relay.alive(fds[0]));
+    const queued = conn.out.total_len;
+    try std.testing.expect(queued > http_high_water);
+    try std.testing.expect(!conn.want_in and conn.want_out);
+
+    const request = "HEAD /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    try relay.appendInput(conn, request, false);
+    relay.processHttpBuffer(conn);
+    try std.testing.expect(relay.alive(fds[0]));
+    try std.testing.expectEqualStrings(request, conn.in.items);
+    try std.testing.expectEqual(queued, conn.out.total_len);
+
+    var flush_budget: queue_io.IoBudget = .{ .bytes_remaining = 1024 };
+    relay.dispatchWithBudget(conn, linux.EPOLL.OUT, &flush_budget);
+    try std.testing.expect(relay.alive(fds[0]));
+    try std.testing.expect(conn.in.items.len == 0 and conn.want_in);
+    try std.testing.expectEqual(@as(u64, 1024), relay.bytes_out);
+    try std.testing.expect(conn.out.total_len > queued - 1024);
 }
 
 test "HTTP upgrade passes pipelined WebSocket bytes on without another read" {
