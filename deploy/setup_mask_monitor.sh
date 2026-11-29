@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# setup_mask_monitor.sh - install masking health self-healing for Caddy + mtproto-proxy.
+# setup_mask_monitor.sh - install local Caddy masking health and recovery.
 #
 # Idempotent helper used by install/setup_masking/setup_tunnel scripts.
 
@@ -286,17 +286,6 @@ sleep 1
 
 if probe_endpoint; then
     logger -t mtproto-mask-health "mask endpoint ${tls_domain} via ${target_host}:${mask_port} recovered after Caddy restart"
-    exit 0
-fi
-
-if systemctl is-active --quiet mtproto-proxy; then
-    logger -t mtproto-mask-health "mask endpoint still unreachable; restarting mtproto-proxy"
-    systemctl restart mtproto-proxy || true
-    sleep 1
-fi
-
-if probe_endpoint; then
-    logger -t mtproto-mask-health "mask endpoint ${tls_domain} via ${target_host}:${mask_port} recovered after mtproto-proxy restart"
     exit 0
 fi
 

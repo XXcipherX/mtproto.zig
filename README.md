@@ -1211,7 +1211,7 @@ ssh root@<VPS_IP> 'bash /opt/mtproto-proxy/setup_tunnel.sh /tmp/awg.conf middlep
 
 > **Note** &nbsp; If WEB mode is already enabled, `setup_tunnel.sh` also refreshes its Caddy listener and relay backend automatically (`10.200.200.1:8444` → `10.200.200.2:443`). Ordinary MTProto and WEB links remain active together.
 
-> **Note** &nbsp; Deploy scripts also install a self-healing masking monitor (`mtproto-mask-health.timer`) that checks local masking endpoint reachability every minute and restarts `mtproto-mask-caddy`/`mtproto-proxy` on failures.
+> **Note** &nbsp; `mtproto-mask-health.timer` probes the local Caddy masking listener every minute. It restarts Caddy on failure and reports a failed check if the listener remains unreachable. The MTProto service is supervised independently.
 
 > **Note** &nbsp; To check tunnel status: `ssh root@<VPS_IP> 'ip netns exec tg_proxy_ns awg show'`
 
