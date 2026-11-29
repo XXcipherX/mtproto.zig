@@ -1387,6 +1387,9 @@ Built-in Split-TLS is opt-in: set `[censorship].desync = true` to split fake `Se
 > **Operational note** &nbsp; High-churn mobile networks can produce many normal disconnects (`ConnectionResetByPeer`/`EndOfStream`). In release builds these are logged at debug level to keep production logs signal-focused.
 
 The runtime log filter also skips diagnostic-only client-IP/address formatting and close-lifetime clock reads when their level is disabled. Enabled messages retain the same details; `log_level` takes effect on restart for both ordinary proxy and WEB relay processes.
+On Linux, both daemons send log records to a bounded nonblocking pipe drained
+by a dedicated stderr writer. A stalled log sink can cause records to be
+dropped when the pipe fills. Shutdown waits up to 100 ms for the remaining logs.
 
 Before rejecting an allocation at a worker's dynamic-buffer limit, the ordinary
 proxy releases enough free cached queue pages for one retry. Active output and

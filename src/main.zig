@@ -22,17 +22,12 @@ const web_capability = @import("web/capability.zig");
 const web_relay = @import("web/relay.zig");
 const web_probe_material = @import("web/probe_material.zig");
 
-// Custom lock-free log function: formats into a stack buffer and writes
-// to stderr in a single write() syscall. On Linux, write() is atomic for
-// sizes <= PIPE_BUF (4096 bytes), so messages from different threads
-// don't interleave. This avoids the global stderr_mutex that Zig's
-// default logger uses, which causes catastrophic contention under
-// hundreds of concurrent threads.
+// Format into a stack buffer that fits one atomic write to the daemon log pipe.
 pub const std_options = std.Options{
     // Set comptime level to .debug so all log calls are compiled in.
     // Runtime filtering is shared with argument preparation via runtime_io.
     .log_level = .debug,
-    .logFn = lockFreeLog,
+    .logFn = daemonLog,
 };
 
 // Left-align the standard Zig level name to the longest built-in label. This
@@ -57,7 +52,7 @@ fn formatLogPrefix(
     return out[0 .. prefix_len + 1];
 }
 
-fn lockFreeLog(
+fn daemonLog(
     comptime message_level: std.log.Level,
     comptime scope: @EnumLiteral(),
     comptime format: []const u8,
@@ -66,10 +61,10 @@ fn lockFreeLog(
     // Runtime filter: skip messages below configured level
     if (!runtime_io.logEnabled(message_level, scope)) return;
 
-    var buf: [4096]u8 = undefined;
+    var buf: [runtime_io.log_record_capacity]u8 = undefined;
     const prefix = formatLogPrefix(message_level, scope, &buf);
     const body = std.mem.print(buf[prefix.len..], format ++ "\n", args) catch return;
-    runtime_io.writeStderr(buf[0 .. prefix.len + body.len]);
+    runtime_io.writeLogRecord(buf[0 .. prefix.len + body.len]);
 }
 
 const log = std.log.scoped(.mtproto);
@@ -627,6 +622,8 @@ pub fn main(init: std.process.Init) !void {
 
     if (web_relay_mode) {
         if (show_secrets or print_links) return error.InvalidArguments;
+        try runtime_io.startDaemonLogging();
+        defer runtime_io.stopDaemonLogging();
         cfg.emitWarnings();
         return runWebRelay(allocator, io, &cfg);
     }
@@ -675,6 +672,9 @@ pub fn main(init: std.process.Init) !void {
         managed_buffer_limit_bytes,
         show_secrets,
     );
+
+    try runtime_io.startDaemonLogging();
+    defer runtime_io.stopDaemonLogging();
 
     // Emit config warnings (e.g. buffer too small, memory concerns)
     cfg.emitWarnings();

@@ -75,7 +75,8 @@ Code anchors:
 - `src/proxy/middle_proxy_nat.zig`, `middle_proxy_routing.zig`, `middle_proxy_handshake.zig`, `timeout_policy.zig` (egress discovery, route/cooldown policy, handshake KDF/frame preparation, pure slot-deadline calculations)
 - MiddleProxy reachability batches stop when every pending fd fails. Poll waits derive from one monotonic batch deadline, including early wakeups and EINTR, with at most 100 ms between stop checks; never spend the remaining timeout polling an all-negative fd list.
 - `src/proxy/socket_ops.zig`, `src/runtime/tcp_options.zig`, `src/runtime/linux_events.zig` (proxy-specific socket errors, shared best-effort TCP tuning, and epoll/timerfd/eventfd primitives)
-- `src/main.zig` (CLI/startup orchestration, capacity policy/banner, lock-free logger, client-facing link metadata)
+- `src/main.zig` (CLI/startup orchestration, capacity policy/banner, log formatting, client-facing link metadata)
+- `src/runtime/io.zig` (direct CLI output and daemon log pipe). Linux producers write at most `PIPE_BUF` in one nonblocking syscall and drop a record when the pipe is full. A dedicated thread owns the blocking stderr writes. Close the pipe after the relay workers join and allow up to 100 ms to drain it before process exit.
 - `src/runtime/io.zig` shares the startup-only runtime log level between the logger and `logEnabled(level, scope)` guards. Set it before starting workers; guard diagnostic-only address formatting, clocks and divisions before computing their arguments. Preserve functional preparation and enabled log contents.
 - `src/runtime/resources.zig`, `src/runtime/signals.zig` (host/cgroup memory detection and the process signal/eventfd bridge; neither owns the application `std.Io` backend)
 - `src/http_fetch.zig` (bounded HTTPS fetch helper for background public-IPv4 and MiddleProxy metadata discovery)
