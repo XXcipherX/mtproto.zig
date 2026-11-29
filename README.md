@@ -689,7 +689,8 @@ session's resume pass immediately.
 Every inbound relay message is validated completely before its first stream/window
 mutation; client control frames are restricted to HELLO before adoption and PONG after
 it, and 4096 deduplicated closed-stream tombstones make valid late DATA/WINDOW/CLOSE
-races harmless without permitting stream-id reuse. Pre-adoption browser reconnects
+races harmless without permitting stream-id reuse. A later frame in an accepted
+batch stays valid even if an earlier close evicts its tombstone. Pre-adoption browser reconnects
 replay the initial handshake only once. The nonce-CSP bridge validates the entire
 downlink message before delivery. Native bridges receive existing batches in groups
 of at most 256 KiB at complete frame boundaries, without a batching timer; a larger

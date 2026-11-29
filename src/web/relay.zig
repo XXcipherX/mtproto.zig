@@ -1656,7 +1656,7 @@ pub const Relay = struct {
         while (true) {
             const maybe = it.next() catch unreachable;
             const f = maybe orelse break;
-            self.handleRelayFrame(session, f) catch |err| {
+            self.applyRelayFrame(session, f) catch |err| {
                 log.debug("relay protocol error: {any}", .{err});
                 // `error.CarrierClosed` means sendFrame already dropped the carrier —
                 // and destroySession freed `session` with it. Only a still-live carrier
@@ -1729,7 +1729,7 @@ pub const Relay = struct {
                 .incomplete => return error.Protocol,
                 .frame => |value| value,
             };
-            if (only.consumed != message.len) return error.Protocol;
+            if (only.consumed != message.len or only.value.type != .hello) return error.Protocol;
             try validateClientFrameShape(false, only.value);
             return;
         }
@@ -1809,9 +1809,8 @@ pub const Relay = struct {
         }
     }
 
-    fn handleRelayFrame(self: *Relay, session: *Session, f: frame.Frame) !void {
-        try validateClientFrameShape(session.welcomed, f);
-        if (!session.welcomed and f.type != .hello) return error.Protocol;
+    /// Apply a frame only after the complete carrier message has passed preflight.
+    fn applyRelayFrame(self: *Relay, session: *Session, f: frame.Frame) !void {
         if (f.stream_id == 0) {
             switch (f.type) {
                 .hello => {
@@ -1829,16 +1828,9 @@ pub const Relay = struct {
         }
 
         const entry = session.streams.get(f.stream_id) orelse {
-            if (session.recentlyClosed(f.stream_id)) {
-                // Late DATA/WINDOW/CLOSE for a stream we just closed is an ordinary
-                // cross-direction race. The client may never reuse a stream id.
-                return switch (f.type) {
-                    .data, .window, .close => {},
-                    else => error.Protocol,
-                };
-            }
-            if (f.type != .open) return error.Protocol;
-            try self.openStream(session, f.stream_id);
+            // Preflight already proved each non-OPEN targeted a known stream.
+            // A prior frame can close/refuse it or evict its old tombstone.
+            if (f.type == .open) try self.openStream(session, f.stream_id);
             return;
         };
 
@@ -2683,7 +2675,7 @@ test "WEB budgeted backend HUP parks under zero window and resumes unread bytes"
     try std.testing.expect(backend.hup_parked);
     try std.testing.expectEqual(@as(usize, 0), linux.epoll_wait(relay.epoll_fd, &event, 1, 0));
     const grant = frame.windowPayload(1024);
-    try relay.handleRelayFrame(&session, .{ .type = .window, .stream_id = 1, .payload = &grant });
+    try relay.applyRelayFrame(&session, .{ .type = .window, .stream_id = 1, .payload = &grant });
     try std.testing.expect(!backend.hup_parked);
     try std.testing.expectEqual(@as(usize, 1), linux.epoll_wait(relay.epoll_fd, &event, 1, 0));
     budget = .{ .bytes_remaining = 1024 };
@@ -3020,23 +3012,51 @@ test "carrier validates the entire batch before applying its first frame" {
     try std.testing.expect(conn.close_after_flush);
 }
 
-test "closed streams ignore only well-formed late frames and reject id reuse" {
+test "late frames stay valid after another close evicts their tombstone within the same batch" {
     const allocator = std.testing.allocator;
     var relay = testRelay(allocator, 1024 * 1024);
-    var conn = Conn{ .fd = -1, .kind = .websocket, .peer = net_helpers.ip4(.{ 127, 0, 0, 1 }, 0), .out = .{ .allocator = allocator } };
-    var ids = [_]u32{7};
+    defer relay.conns.deinit(allocator);
+    defer relay.batch_fds.deinit(allocator);
+    var conn = Conn{ .fd = -1, .kind = .websocket, .peer = net_helpers.ip4(.{ 127, 0, 0, 1 }, 0), .out = .{ .allocator = allocator }, .want_out = true };
+    defer conn.out.deinit();
+    defer conn.batch.deinit(allocator);
+    var ids = [_]u32{ 7, 6 };
     var session = Session{ .conn = &conn, .user = "test", .client_addr = null, .welcomed = true, .closed_ids = &ids };
     defer session.streams.deinit(allocator);
+    conn.session = &session;
+    try relay.conns.put(allocator, conn.fd, &conn);
+    try conn.out.appendCopy("queued output");
     var neighbor = Stream{ .id = 8, .session = &session };
     try session.streams.put(allocator, neighbor.id, &neighbor);
-    try relay.handleRelayFrame(&session, .{ .type = .data, .stream_id = 7, .payload = "late" });
-    try relay.handleRelayFrame(&session, .{ .type = .window, .stream_id = 7, .payload = &frame.windowPayload(1) });
-    try relay.handleRelayFrame(&session, .{ .type = .close, .stream_id = 7, .payload = "" });
-    try std.testing.expectError(error.Protocol, relay.handleRelayFrame(&session, .{ .type = .data, .stream_id = 7, .payload = "" }));
-    try std.testing.expectError(error.Protocol, relay.handleRelayFrame(&session, .{ .type = .window, .stream_id = 7, .payload = &.{ 0, 0, 0, 0 } }));
-    try std.testing.expectError(error.Protocol, relay.handleRelayFrame(&session, .{ .type = .close, .stream_id = 7, .payload = "x" }));
-    try std.testing.expectError(error.Protocol, relay.handleRelayFrame(&session, .{ .type = .open, .stream_id = 7, .payload = "" }));
+
+    var rejected: [frame.header_size]u8 = undefined;
+    frame.writeHeader(&rejected, .open, 7, 0);
+    try std.testing.expectError(error.Protocol, relay.validateCarrierMessage(&session, &rejected));
+
+    const closing_id = 9;
+    const closing = try allocator.create(Stream);
+    var closing_owned = true;
+    defer if (closing_owned) allocator.destroy(closing);
+    closing.* = .{ .id = closing_id, .session = &session };
+    try session.streams.put(allocator, closing_id, closing);
+    var message: [4 * frame.header_size + 8]u8 = undefined;
+    const late_window = frame.windowPayload(1);
+    const frames = [_]frame.Frame{
+        .{ .type = .close, .stream_id = closing_id, .payload = "" },
+        .{ .type = .data, .stream_id = 7, .payload = "late" },
+        .{ .type = .window, .stream_id = 7, .payload = &late_window },
+        .{ .type = .close, .stream_id = 7, .payload = "" },
+    };
+    var used: usize = 0;
+    for (frames) |item| used += (try frame.serialize(message[used..], item.type, item.stream_id, item.payload)).len;
+    relay.handleCarrierMessage(&conn, message[0..used]);
+    closing_owned = session.streams.contains(closing_id);
+    try std.testing.expect(!closing_owned);
+    try std.testing.expect(!session.recentlyClosed(7));
+    try std.testing.expect(!conn.close_after_flush);
     try std.testing.expectEqual(@as(?*Stream, &neighbor), session.streams.get(8));
+    frame.writeHeader(&rejected, .close, 7, 0);
+    try std.testing.expectError(error.Protocol, relay.validateCarrierMessage(&session, &rejected));
 }
 
 test "active-only carrier batches skip closed history without skipping transitions" {
@@ -3300,7 +3320,6 @@ test "unannounced WINDOW grants neither authorize DATA nor accumulate past the w
     var message: [frame.header_size + 2]u8 = undefined;
     _ = try frame.serialize(&message, .data, stream.id, "ab");
     try std.testing.expectError(error.Protocol, relay.validateCarrierMessage(&session, &message));
-    try std.testing.expectError(error.Protocol, relay.handleRelayFrame(&session, .{ .type = .data, .stream_id = stream.id, .payload = "ab" }));
     relay.throttled = false;
     relay.flushWindow(&stream);
     try std.testing.expectEqual(frame.initial_stream_window, stream.recv_window);
