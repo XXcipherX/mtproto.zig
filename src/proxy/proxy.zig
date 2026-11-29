@@ -286,7 +286,8 @@ pub const ProxyState = struct {
     connection_count: std.atomic.Value(u64),
     active_connections: std.atomic.Value(u32),
     handshakes_inflight: std.atomic.Value(u32),
-    mask_target: ?[]const u8,
+    mask_hostname: ?[]const u8,
+    mask_resolver_thread: ?std.Thread,
     mask_addrs: []net.Address,
     trusted_web_peers: web_support.TrustedPeers,
     web_only: bool = false,
@@ -325,7 +326,7 @@ pub const ProxyState = struct {
     middle_proxy_previous_secret_version: u64,
     middle_proxy_nat_ip4: ?[4]u8,
     middle_proxy_nat_pinned: bool,
-    middle_proxy_updater_stop: std.atomic.Value(bool),
+    discovery_stop: std.atomic.Value(bool),
     middle_proxy_refresh_requested: std.atomic.Value(bool),
     middle_proxy_updater_thread: ?std.Thread,
 
@@ -380,11 +381,11 @@ pub const ProxyState = struct {
         );
         errdefer allocator.free(tls_template);
 
-        var mask_target: ?[]const u8 = null;
+        var mask_hostname: ?[]const u8 = null;
         var resolved_addrs: []net.Address = &.{};
         errdefer if (resolved_addrs.len > 0) allocator.free(resolved_addrs);
         if (cfg.mask) {
-            mask_target = blk: {
+            const mask_target: []const u8 = blk: {
                 if (cfg.mask_port == 443) break :blk cfg.tls_domain;
 
                 if (isRunningInNonInitNetns(io)) {
@@ -397,16 +398,17 @@ pub const ProxyState = struct {
 
                 break :blk "127.0.0.1";
             };
-            if (std.Io.net.IpAddress.parse(mask_target.?, cfg.mask_port)) |_| {
-                const list = try net.getAddressList(allocator, io, mask_target.?, cfg.mask_port);
+            if (std.Io.net.IpAddress.parse(mask_target, cfg.mask_port)) |_| {
+                const list = try net.getAddressList(allocator, io, mask_target, cfg.mask_port);
                 if (list.addrs.len > 0) {
                     resolved_addrs = list.addrs;
-                    log.info("Using literal mask target '{s}:{d}'", .{ mask_target.?, cfg.mask_port });
+                    log.info("Using literal mask target '{s}:{d}'", .{ mask_target, cfg.mask_port });
                 } else {
                     list.deinit();
                 }
             } else |_| {
-                log.info("Mask target '{s}:{d}' will be resolved in the background", .{ mask_target.?, cfg.mask_port });
+                mask_hostname = mask_target;
+                log.info("Mask target '{s}:{d}' will be resolved in the background", .{ mask_target, cfg.mask_port });
             }
         }
 
@@ -463,7 +465,8 @@ pub const ProxyState = struct {
             .connection_count = .init(0),
             .active_connections = .init(0),
             .handshakes_inflight = .init(0),
-            .mask_target = mask_target,
+            .mask_hostname = mask_hostname,
+            .mask_resolver_thread = null,
             .mask_addrs = resolved_addrs,
             .trusted_web_peers = trusted_web_peers,
             .web_only = cfg.web.onlyActive(),
@@ -498,14 +501,14 @@ pub const ProxyState = struct {
             .middle_proxy_previous_secret_version = 0,
             .middle_proxy_nat_ip4 = detected_nat_ip4,
             .middle_proxy_nat_pinned = detected_nat_ip4 != null,
-            .middle_proxy_updater_stop = std.atomic.Value(bool).init(false),
+            .discovery_stop = std.atomic.Value(bool).init(false),
             .middle_proxy_refresh_requested = std.atomic.Value(bool).init(false),
             .middle_proxy_updater_thread = null,
         };
     }
 
     pub fn deinit(self: *ProxyState) void {
-        self.stopMiddleProxyUpdater();
+        self.stopDiscovery();
         if (self.web_mask_dns) |cache| cache.destroy();
         self.allocator.destroy(self.security);
         self.middle_proxy_lock.lock();
@@ -576,15 +579,10 @@ pub const ProxyState = struct {
         if (builtin.target.os.tag != .linux) return error.UnsupportedOperatingSystem;
         if (self.web_mask_dns) |cache| try cache.start();
 
-        var middle_proxy_updater_started = false;
-        defer {
-            if (middle_proxy_updater_started) self.stopMiddleProxyUpdater();
-        }
-
-        if (self.config.requiresMiddleProxyRuntime()) {
-            self.startMiddleProxyUpdater();
-            middle_proxy_updater_started = self.middle_proxy_updater_thread != null;
-        }
+        self.discovery_stop.store(false, .release);
+        defer self.stopDiscovery();
+        self.startMaskResolver();
+        if (self.config.requiresMiddleProxyRuntime()) self.startMiddleProxyUpdater();
 
         // Startup normally applies this before its banner and buffer sizing.
         // Keep the guard for callers that construct and run ProxyState directly.
@@ -940,7 +938,6 @@ pub const ProxyState = struct {
 
     fn startMiddleProxyUpdater(self: *ProxyState) void {
         if (self.middle_proxy_updater_thread != null) return;
-        self.middle_proxy_updater_stop.store(false, .release);
 
         if (std.Thread.spawn(.{}, ProxyState.middleProxyUpdaterMain, .{self})) |updater| {
             self.middle_proxy_updater_thread = updater;
@@ -949,11 +946,25 @@ pub const ProxyState = struct {
         }
     }
 
-    fn stopMiddleProxyUpdater(self: *ProxyState) void {
-        self.middle_proxy_updater_stop.store(true, .release);
+    fn startMaskResolver(self: *ProxyState) void {
+        const hostname = self.mask_hostname orelse return;
+        if (self.mask_resolver_thread != null) return;
+        if (std.Thread.spawn(.{}, ProxyState.maskResolverMain, .{ self, hostname })) |resolver| {
+            self.mask_resolver_thread = resolver;
+        } else |err| {
+            log.warn("Mask resolver thread failed to start: {any}", .{err});
+        }
+    }
+
+    fn stopDiscovery(self: *ProxyState) void {
+        self.discovery_stop.store(true, .release);
         if (self.middle_proxy_updater_thread) |thread| {
             thread.join();
             self.middle_proxy_updater_thread = null;
+        }
+        if (self.mask_resolver_thread) |thread| {
+            thread.join();
+            self.mask_resolver_thread = null;
         }
     }
 
@@ -961,11 +972,11 @@ pub const ProxyState = struct {
         self.middle_proxy_refresh_requested.store(true, .release);
     }
 
-    fn waitMiddleProxyUpdatePeriod(self: *ProxyState) bool {
+    fn waitDiscoveryPeriod(self: *ProxyState, comptime reactive: bool) bool {
         var slept_ns: u64 = 0;
         while (slept_ns < middle_proxy_update_period_ns) {
-            if (self.middle_proxy_updater_stop.load(.acquire)) return false;
-            if (slept_ns >= middle_proxy_reactive_cooldown_ns and
+            if (self.discovery_stop.load(.acquire)) return false;
+            if (reactive and slept_ns >= middle_proxy_reactive_cooldown_ns and
                 self.middle_proxy_refresh_requested.swap(false, .acq_rel))
             {
                 log.info("Middle-proxy reactive refresh: failed connection(s) suggest stale metadata", .{});
@@ -975,42 +986,44 @@ pub const ProxyState = struct {
             runtime_time.sleep(chunk);
             slept_ns += chunk;
         }
-        return !self.middle_proxy_updater_stop.load(.acquire);
+        return !self.discovery_stop.load(.acquire);
     }
 
     fn middleProxyUpdaterMain(self: *ProxyState) void {
         if (self.config.requiresMiddleProxyRuntime()) {
             self.refreshMiddleProxyNatIp() catch |err| {
-                if (err == error.UpdateCancelled or self.middle_proxy_updater_stop.load(.acquire)) return;
+                if (err == error.UpdateCancelled or self.discovery_stop.load(.acquire)) return;
                 log.warn("Initial middle-proxy NAT IP discovery failed: {any}", .{err});
             };
             // Serve immediately with bundled fallback endpoints. Fetching metadata
             // in this worker keeps a censored or slow core.telegram.org from
             // delaying accepts after a proxy restart.
             self.refreshMiddleProxyInfo() catch |err| {
-                if (err == error.UpdateCancelled or self.middle_proxy_updater_stop.load(.acquire)) return;
+                if (err == error.UpdateCancelled or self.discovery_stop.load(.acquire)) return;
                 log.warn("Initial middle-proxy refresh failed, using bundled defaults: {any}", .{err});
             };
         }
-        self.refreshMaskAddresses();
-
-        while (self.waitMiddleProxyUpdatePeriod()) {
+        while (self.waitDiscoveryPeriod(true)) {
             if (self.config.requiresMiddleProxyRuntime()) {
                 self.refreshMiddleProxyNatIp() catch |err| {
-                    if (err == error.UpdateCancelled or self.middle_proxy_updater_stop.load(.acquire)) return;
+                    if (err == error.UpdateCancelled or self.discovery_stop.load(.acquire)) return;
                     log.warn("Middle-proxy NAT IP discovery failed: {any}", .{err});
                 };
                 self.refreshMiddleProxyInfo() catch |err| {
-                    if (err == error.UpdateCancelled or self.middle_proxy_updater_stop.load(.acquire)) return;
+                    if (err == error.UpdateCancelled or self.discovery_stop.load(.acquire)) return;
                     log.warn("Middle-proxy refresh failed: {any}", .{err});
                 };
             }
-            self.refreshMaskAddresses();
         }
     }
 
+    fn maskResolverMain(self: *ProxyState, hostname: []const u8) void {
+        self.refreshMaskAddresses(hostname);
+        while (self.waitDiscoveryPeriod(false)) self.refreshMaskAddresses(hostname);
+    }
+
     fn refreshMiddleProxyNatIp(self: *ProxyState) !void {
-        if (self.middle_proxy_nat_pinned or self.middle_proxy_updater_stop.load(.acquire)) return;
+        if (self.middle_proxy_nat_pinned or self.discovery_stop.load(.acquire)) return;
 
         // An AWG config file only describes a possible tunnel. Its Endpoint is the
         // MiddleProxy egress address only while this process actually runs inside the
@@ -1023,16 +1036,16 @@ pub const ProxyState = struct {
             awg_ip = try detectAwgEndpointIpv4(
                 self.allocator,
                 self.io,
-                &self.middle_proxy_updater_stop,
+                &self.discovery_stop,
             );
         }
 
         var public_ip: ?[4]u8 = null;
-        if (awg_ip == null and !self.middle_proxy_updater_stop.load(.acquire)) {
+        if (awg_ip == null and !self.discovery_stop.load(.acquire)) {
             public_ip = try detectPublicIpv4(
                 self.allocator,
                 self.io,
-                &self.middle_proxy_updater_stop,
+                &self.discovery_stop,
             );
         }
 
@@ -1050,7 +1063,7 @@ pub const ProxyState = struct {
     fn publishMiddleProxyNatIp(self: *ProxyState, ip: [4]u8) !bool {
         self.middle_proxy_lock.lock();
         defer self.middle_proxy_lock.unlock();
-        if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+        if (self.discovery_stop.load(.acquire)) return error.UpdateCancelled;
         if (self.middle_proxy_nat_pinned) return false;
         if (self.middle_proxy_nat_ip4) |previous| {
             if (std.mem.eql(u8, &previous, &ip)) return false;
@@ -1059,23 +1072,22 @@ pub const ProxyState = struct {
         return true;
     }
 
-    fn refreshMaskAddresses(self: *ProxyState) void {
-        const target = self.mask_target orelse return;
-        if (self.middle_proxy_updater_stop.load(.acquire)) return;
+    fn refreshMaskAddresses(self: *ProxyState, target: []const u8) void {
+        if (self.discovery_stop.load(.acquire)) return;
 
         const list = net.getAddressListCancelable(
             self.allocator,
             self.io,
             target,
             self.config.mask_port,
-            &self.middle_proxy_updater_stop,
+            &self.discovery_stop,
         ) catch |err| {
-            if (!self.middle_proxy_updater_stop.load(.acquire)) {
+            if (!self.discovery_stop.load(.acquire)) {
                 log.warn("Failed to resolve mask target '{s}:{d}': {any}", .{ target, self.config.mask_port, err });
             }
             return;
         };
-        if (self.middle_proxy_updater_stop.load(.acquire)) {
+        if (self.discovery_stop.load(.acquire)) {
             list.deinit();
             return;
         }
@@ -1086,7 +1098,7 @@ pub const ProxyState = struct {
         prioritizeIpv4Addresses(list.addrs);
 
         self.middle_proxy_lock.lock();
-        if (self.middle_proxy_updater_stop.load(.acquire)) {
+        if (self.discovery_stop.load(.acquire)) {
             self.middle_proxy_lock.unlock();
             list.deinit();
             return;
@@ -1102,21 +1114,21 @@ pub const ProxyState = struct {
     fn fetchMiddleProxyMetadata(self: *ProxyState, label: []const u8, url: []const u8) ![]u8 {
         var attempt: u8 = 0;
         while (attempt < 2) : (attempt += 1) {
-            if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+            if (self.discovery_stop.load(.acquire)) return error.UpdateCancelled;
             const bytes = http_fetch.fetchUrlBytes(
                 self.allocator,
                 self.io,
                 url,
                 .{
                     .max_response_bytes = 1 * 1024 * 1024,
-                    .stop = &self.middle_proxy_updater_stop,
+                    .stop = &self.discovery_stop,
                 },
             ) catch |err| {
                 if (err == error.HttpRequestTimedOut and attempt == 0) {
                     log.info("Middle-proxy {s} request timed out; retrying once in 1s", .{label});
                     var waited: u64 = 0;
                     while (waited < std.time.ns_per_s) : (waited += 100 * std.time.ns_per_ms) {
-                        if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+                        if (self.discovery_stop.load(.acquire)) return error.UpdateCancelled;
                         runtime_time.sleep(100 * std.time.ns_per_ms);
                     }
                     continue;
@@ -1136,7 +1148,7 @@ pub const ProxyState = struct {
     }
 
     fn refreshMiddleProxyInfo(self: *ProxyState) !void {
-        if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+        if (self.discovery_stop.load(.acquire)) return error.UpdateCancelled;
         const cfg_bytes = try self.fetchMiddleProxyMetadata("getProxyConfig", middle_proxy_config_url);
         defer secureFree(self.allocator, cfg_bytes);
 
@@ -1147,7 +1159,7 @@ pub const ProxyState = struct {
         var next_media_candidates: [5][16]net.Address = undefined;
         var next_media_candidate_lens: [5]usize = @splat(0);
         for (0..next_primary.len) |i| {
-            if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+            if (self.discovery_stop.load(.acquire)) return error.UpdateCancelled;
             const dc_num: i16 = @intCast(i + 1);
 
             var candidates: [16]net.Address = undefined;
@@ -1156,7 +1168,7 @@ pub const ProxyState = struct {
                 null
             else if (i == 3)
                 candidates[0]
-            else if (trySelectReachableMiddleProxy(candidates[0..count], 1200, &self.middle_proxy_updater_stop)) |reachable|
+            else if (trySelectReachableMiddleProxy(candidates[0..count], 1200, &self.discovery_stop)) |reachable|
                 reachable
             else
                 candidates[0];
@@ -1171,7 +1183,7 @@ pub const ProxyState = struct {
                 null
             else if (i == 3)
                 media_candidates[0]
-            else if (trySelectReachableMiddleProxy(media_candidates[0..media_count], 1200, &self.middle_proxy_updater_stop)) |reachable|
+            else if (trySelectReachableMiddleProxy(media_candidates[0..media_count], 1200, &self.discovery_stop)) |reachable|
                 reachable
             else
                 media_candidates[0];
@@ -1190,7 +1202,7 @@ pub const ProxyState = struct {
         }
         const next_addr_203 = if (count_203 == 0) null else candidates_203[0];
 
-        if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+        if (self.discovery_stop.load(.acquire)) return error.UpdateCancelled;
         const next_secret = try self.fetchMiddleProxyMetadata("getProxySecret", middle_proxy_secret_url);
         defer secureFree(self.allocator, next_secret);
 
@@ -6660,7 +6672,7 @@ test "middle proxy updater stop joins sleeping thread" {
 
     state.startMiddleProxyUpdater();
     try std.testing.expect(state.middle_proxy_updater_thread != null);
-    state.stopMiddleProxyUpdater();
+    state.stopDiscovery();
     try std.testing.expect(state.middle_proxy_updater_thread == null);
 }
 
