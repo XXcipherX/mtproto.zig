@@ -126,9 +126,10 @@ For the pinned Desktop profile, 3-second JavaScript probes and a 10-second nativ
 health timeout check the local WebView. Native handshake/write acknowledgement,
 browser-fallback and MTProto response timers are separate; see
 `../skills/client-behavior/SKILL.md`. Do not use those local health values to tune
-server PING/PONG or infer a client engine. The relay itself probes after 20 seconds
-without received carrier bytes and closes after 90 seconds without received bytes;
-one late PONG alone is not a close condition. Keep MtProtoKit and optional Rust
+server PING/PONG or infer a client engine. The relay closes an upgraded socket
+if a valid HELLO does not arrive within 10 seconds. Once adopted, the relay probes
+after 20 seconds without received bytes and closes after 90 seconds of silence.
+One late PONG alone is not a close condition. Keep MtProtoKit and optional Rust
 watchdogs separate even though their Swift WEB carrier is shared.
 
 In the pinned iOS profile, carrier demand aggregates per-account `shouldKeepConnection`

@@ -604,6 +604,9 @@ Without `[web].public_dir`, an ordinary request to the WEB hostname receives the
 
 The permanent HMAC capability authenticates only the exact origin-form bootstrap `GET /?bridge=<capability>` (or `GET /P/?bridge=…` with `[web].base_path = "P"`). Each successful bootstrap mints a random 32-byte, 43-character carrier token valid for about two minutes. The WebSocket then uses the exact path `/api/v1/socket` (or `/P/api/v1/socket`) with no bearer in its URI and sends the token only as `Sec-WebSocket-Protocol: tproxy-v1.<token>`. Tokens are bounded, single-attach credentials: a failed pre-WELCOME carrier may retry, while an adopted carrier consumes its token. Random invalid capabilities behave like ordinary public traffic, but a genuine capability in a malformed/duplicated request fails closed instead of selecting public content. `/P` without the trailing slash is deliberately not redirected.
 
+An upgraded WEB carrier has 10 seconds to send a valid `HELLO`. Other WebSocket
+traffic does not extend that deadline.
+
 WEB credential lookup first checks an index of the first 64 decoded bits. Unknown
 prefixes require no full credential comparisons or lookup allocations, with expected
 constant lookup cost even for large user/token sets. A prefix hit still performs the

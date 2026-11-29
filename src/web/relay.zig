@@ -89,6 +89,7 @@ const http_head_timeout_ms: i64 = 15_000;
 const http_idle_timeout_ms: i64 = 30_000;
 
 const backend_connect_timeout_ms: i64 = 10_000;
+const session_hello_timeout_ms: i64 = 10_000;
 
 /// Sessions are kept alive by PING/PONG, not by traffic: an idle MTProto connection is
 /// legitimately silent for minutes.
@@ -347,6 +348,10 @@ const Conn = struct {
     /// Client credit seen on the last read pass. Sampled here because closeStream
     /// detaches the stream before closeConn logs, so reading it at close is always 0.
     last_window: u32 = 0,
+
+    fn deadlineExpired(self: *const Conn, now: i64) bool {
+        return self.deadline_ms != 0 and now >= self.deadline_ms;
+    }
 };
 
 const Stream = struct {
@@ -1406,13 +1411,14 @@ pub const Relay = struct {
             self.closeConn(conn, "out of memory");
             return;
         };
+        const now = nowMs();
         session.* = .{
             .conn = conn,
             .user = user,
             .client_addr = self.clientAddress(conn, request),
             .carrier_token = token,
-            .last_rx_ms = nowMs(),
-            .last_ping_ms = nowMs(),
+            .last_rx_ms = now,
+            .last_ping_ms = now,
         };
         session.closed_ids = self.allocator.alloc(u32, closed_history) catch {
             self.allocator.destroy(session);
@@ -1424,7 +1430,7 @@ pub const Relay = struct {
         conn.kind = .websocket;
         conn.session = session;
         conn.close_after_flush = false;
-        conn.deadline_ms = 0;
+        conn.deadline_ms = now + session_hello_timeout_ms;
         self.session_count += 1;
 
         _ = self.writePair(conn, head, "") catch |err| {
@@ -1814,6 +1820,12 @@ pub const Relay = struct {
         if (f.stream_id == 0) {
             switch (f.type) {
                 .hello => {
+                    const conn = session.conn;
+                    if (conn.deadlineExpired(nowMs())) {
+                        self.closeConn(conn, "carrier HELLO timed out");
+                        return error.CarrierClosed;
+                    }
+                    conn.deadline_ms = 0;
                     session.welcomed = true;
                     // WELCOME must arrive alone: the client parses the first carrier
                     // message and requires exactly one WELCOME frame in it.
@@ -2259,9 +2271,9 @@ pub const Relay = struct {
             var budget: queue_io.IoBudget = .{};
             self.io_budget = &budget;
             defer self.io_budget = null;
-            if (conn.deadline_ms != 0 and now >= conn.deadline_ms) {
+            if (conn.deadlineExpired(now)) {
                 if (conn.connecting and self.retryBackend(conn)) continue;
-                self.closeConn(conn, "timed out");
+                self.closeConn(conn, if (conn.kind == .websocket) "carrier HELLO timed out" else "timed out");
                 continue;
             }
             if (conn.kind == .backend and runtime_io.logEnabled(.debug, .web)) {
@@ -2270,8 +2282,6 @@ pub const Relay = struct {
             if (conn.kind != .websocket) continue;
             const session = conn.session orelse continue;
 
-            // Checked before `welcomed`, so a carrier that upgrades and then never
-            // sends HELLO is reaped instead of living forever.
             if (now - session.last_rx_ms >= session_silence_timeout_ms) {
                 self.closeConn(conn, "carrier silent");
                 continue;
@@ -2297,7 +2307,7 @@ pub const Relay = struct {
             // which the client saw as a dead connection and retried, restarting every
             // download from zero. Any inbound frame already proves the carrier is alive
             // (`last_rx_ms`), and a genuinely half-open socket produces none at all, so
-            // `session_silence_timeout_ms` above is the correct — and only — kill.
+            // `session_silence_timeout_ms` above governs adopted carriers.
             const quiet_for = now - session.last_rx_ms;
             if (quiet_for >= ping_interval_ms and now - session.last_ping_ms >= ping_interval_ms) {
                 session.last_ping_ms = now;
@@ -2989,6 +2999,37 @@ test "HELLO must be the only frame in its carrier message" {
     try std.testing.expect(conn.close_after_flush);
 }
 
+test "carrier activity does not extend the HELLO deadline" {
+    const allocator = std.testing.allocator;
+    var relay = testRelay(allocator, 1024 * 1024);
+    relay.opts.max_streams = 1;
+    defer relay.conns.deinit(allocator);
+    defer relay.pending_close.deinit(allocator);
+    defer relay.pending_free.deinit(allocator);
+    defer relay.tick_scratch.deinit(allocator);
+    try relay.conns.ensureTotalCapacity(allocator, 1);
+    try relay.pending_close.ensureTotalCapacity(allocator, 1);
+    try relay.pending_free.ensureTotalCapacity(allocator, 1);
+
+    const conn = try allocator.create(Conn);
+    const deadline = 100 + session_hello_timeout_ms;
+    conn.* = .{ .fd = -1, .kind = .websocket, .peer = net_helpers.ip4(.{ 127, 0, 0, 1 }, 0), .out = .{ .allocator = allocator }, .deadline_ms = deadline };
+    relay.conns.putAssumeCapacity(conn.fd, conn);
+    defer {
+        if (relay.alive(-1)) relay.closeConn(conn, "test cleanup");
+        relay.drainPendingCloses();
+    }
+    const session = try allocator.create(Session);
+    session.* = .{ .conn = conn, .user = "test", .client_addr = null, .last_rx_ms = deadline - 1 };
+    conn.session = session;
+    relay.session_count = 1;
+    relay.tick(deadline - 1);
+    try std.testing.expect(relay.alive(-1));
+    relay.tick(deadline);
+    try std.testing.expect(!relay.alive(-1));
+    try std.testing.expectEqual(@as(u32, 0), relay.session_count);
+}
+
 test "carrier validates the entire batch before applying its first frame" {
     const allocator = std.testing.allocator;
     var relay = testRelay(allocator, 1024 * 1024);
@@ -3663,6 +3704,11 @@ test "HTTP upgrade passes pipelined WebSocket bytes on without another read" {
     try std.testing.expectEqual(ConnKind.websocket, conn.kind);
     try std.testing.expectEqualSlices(u8, pong[0..2], conn.in.items);
     try std.testing.expectEqual(@as(usize, 2), compactions_for_test); // HTTP once, WebSocket once.
+    try std.testing.expectEqual(conn.session.?.last_rx_ms + session_hello_timeout_ms, conn.deadline_ms);
+    var hello: [frame.header_size + 1]u8 = undefined;
+    relay.handleCarrierMessage(&conn, try frame.serialize(&hello, .hello, 0, &.{1}));
+    try std.testing.expect(conn.session.?.welcomed);
+    try std.testing.expectEqual(@as(i64, 0), conn.deadline_ms);
 }
 
 test "a burst of tiny websocket frames compacts the carrier buffer once, not once per frame" {
