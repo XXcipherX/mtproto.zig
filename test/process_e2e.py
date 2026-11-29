@@ -19,8 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SECRET_HEX = "00112233445566778899aabbccddeeff"
 TLS_DOMAIN = "e2e.example"
-CLIENT_PAYLOAD = bytes(range(192))
-DC_RESPONSE = bytes((index * 17) & 0xFF for index in range(48))
+CLIENT_FRAME = struct.pack("<I", 192) + bytes(range(192))
+DC_FRAME = struct.pack("<I", 48) + bytes((index * 17) & 0xFF for index in range(48))
 DC_NONCE_SIZE = 64
 
 
@@ -75,7 +75,6 @@ def generate_obfuscated_handshake(generator: Path) -> bytes:
 class FakeDatacenter:
     def __init__(self) -> None:
         self.port = free_port()
-        self.received = b""
         self.error: BaseException | None = None
         self.ready = threading.Event()
         self.response_sent = threading.Event()
@@ -90,7 +89,8 @@ class FakeDatacenter:
             raise RuntimeError("fake DC failed during startup") from self.error
 
     def _serve(self) -> None:
-        expected = DC_NONCE_SIZE + len(CLIENT_PAYLOAD)
+        from stress_crypto import dc_ciphers
+
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -101,8 +101,16 @@ class FakeDatacenter:
                 connection, _ = listener.accept()
                 with connection:
                     connection.settimeout(5)
-                    self.received = recv_exact(connection, expected)
-                    connection.sendall(DC_RESPONSE)
+                    nonce = recv_exact(connection, DC_NONCE_SIZE)
+                    receive, send = dc_ciphers(nonce)
+                    try:
+                        request = receive.apply(recv_exact(connection, len(CLIENT_FRAME)))
+                        if request != CLIENT_FRAME:
+                            raise AssertionError("fake DC received a corrupted C2S frame")
+                        connection.sendall(send.apply(DC_FRAME))
+                    finally:
+                        receive.close()
+                        send.close()
                     self.response_sent.set()
                     self.release.wait(timeout=5)
         except BaseException as error:  # noqa: BLE001 - report worker failures to the test thread.
@@ -155,6 +163,7 @@ def write_config(path: Path, port: int, workers: int) -> None:
             tls_domain = "{TLS_DOMAIN}"
             mask = false
             desync = false
+            fast_mode = false
 
             [access.users]
             e2e = "{SECRET_HEX}"
@@ -222,6 +231,7 @@ def main() -> int:
 
     sys.path.insert(0, str(ROOT / "test"))
     from capacity_connections_probe import build_tls_auth_client_hello
+    from stress_crypto import client_ciphers
 
     fake_dc = FakeDatacenter()
     fake_dc.start()
@@ -260,25 +270,32 @@ def main() -> int:
                     raise AssertionError("proxy returned an invalid FakeTLS record sequence")
 
                 handshake = generate_obfuscated_handshake(obf_gen)
-                client.sendall(tls_record(0x14, b"\x01"))
-                client.sendall(tls_record(0x17, handshake) + tls_record(0x17, CLIENT_PAYLOAD))
-
-                if not fake_dc.response_sent.wait(timeout=5):
-                    raise AssertionError("fake DC did not receive the relayed client payload")
-                if fake_dc.error is not None:
-                    raise RuntimeError("fake DC worker failed") from fake_dc.error
-
-                record_type, response = recv_tls_record(client)
-                if record_type != 0x17 or len(response) != len(DC_RESPONSE):
-                    raise AssertionError(
-                        "proxy did not return the fake DC response as one TLS application record"
+                send, receive = client_ciphers(handshake, bytes.fromhex(SECRET_HEX))
+                try:
+                    encrypted = send.apply(CLIENT_FRAME)
+                    # Split inside a CTR block to cover continuity across TLS records.
+                    client.sendall(
+                        tls_record(0x14, b"\x01")
+                        + tls_record(0x17, handshake)
+                        + tls_record(0x17, encrypted[:37])
+                        + tls_record(0x17, encrypted[37:])
                     )
+                    if not fake_dc.response_sent.wait(timeout=5):
+                        raise AssertionError("fake DC did not receive the relayed client payload")
+                    if fake_dc.error is not None:
+                        raise RuntimeError(f"fake DC failed: {fake_dc.error}") from fake_dc.error
 
-            if len(fake_dc.received) != DC_NONCE_SIZE + len(CLIENT_PAYLOAD):
-                raise AssertionError(
-                    f"fake DC received {len(fake_dc.received)} bytes; "
-                    f"expected {DC_NONCE_SIZE + len(CLIENT_PAYLOAD)}"
-                )
+                    response = bytearray()
+                    while len(response) < len(DC_FRAME):
+                        record_type, chunk = recv_tls_record(client)
+                        if record_type != 0x17 or not chunk:
+                            raise AssertionError("invalid TLS application record in DC response")
+                        response.extend(receive.apply(chunk))
+                    if response != DC_FRAME:
+                        raise AssertionError("client received a corrupted S2C frame")
+                finally:
+                    send.close()
+                    receive.close()
             proc.terminate()
             proc.wait(timeout=5)
             if proc.returncode != 0:

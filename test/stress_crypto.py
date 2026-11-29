@@ -1,4 +1,4 @@
-"""Native AES-CTR for the offline full-relay stress harness.
+"""Native AES-CTR for the offline process and stress relay tests.
 
 Ubuntu's system OpenSSL is used through ctypes: no per-connection process, Python
 crypto package, package installation, or network access is needed at test time.
@@ -15,7 +15,7 @@ import struct
 
 _lib_name = ctypes.util.find_library("crypto")
 if _lib_name is None:
-    raise RuntimeError("system libcrypto is required by Stress CI")
+    raise RuntimeError("system libcrypto is required by the offline relay tests")
 _lib = ctypes.CDLL(_lib_name)
 _void = ctypes.c_void_p
 _lib.EVP_CIPHER_CTX_new.argtypes = []

@@ -167,6 +167,10 @@ from a low-level module into `EventLoop`.
 
 ## Offline Relay Stress Boundary
 
+`test/process_e2e.py` uses the same OpenSSL CTR helper as the stress harness.
+The fake DC validates the direct nonce and decrypted C2S frame. The client
+compares the decrypted S2C frame across any TLS record boundaries.
+
 `test/stress_ci.py` and `.github/workflows/stress-ci.yml` exercise this same
 FakeTLS → obfuscated MTProto → direct-DC relay path with thousands of complete
 synthetic sessions, not merely TCP/FakeTLS capacity. The asyncio fake DC derives

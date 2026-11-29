@@ -266,8 +266,9 @@ zig build -Doptimize=fast soak -- --seconds=120 --threads=8 --max-payload=131072
 The process E2E compiles a non-shipping daemon variant with a loopback-only DC
 override, then drives the real listener through FakeTLS, the 64-byte obfuscated
 handshake, direct-DC setup, and bidirectional relay. Its fake DC checks that the
-proxy's own nonce and the complete client payload arrive before returning a
-response through the S2C TLS path; no Telegram endpoint or public network is used.
+proxy's nonce decodes correctly and compares every byte of the decrypted client
+frame. The client compares the decrypted response across TLS record boundaries.
+The test uses the system OpenSSL `libcrypto` and a loopback DC.
 CI runs this scenario in both Debug and the shipping build mode, so the installed
 optimization/safety combination must execute successfully rather than merely link.
 

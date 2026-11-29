@@ -2,6 +2,10 @@
 
 This folder contains practical tools to validate **capacity**, **stability**, and **memory behavior** of `mtproto.zig` and reference implementations.
 
+`zig build e2e` runs the daemon against a loopback fake DC. The Python fixture
+uses the system OpenSSL `libcrypto` to validate the DC nonce and compare the
+decrypted intermediate frame in each direction, including across TLS records.
+
 ## Docker Compose installer E2E
 
 `installer-e2e/run.sh` boots a privileged, isolated systemd container with its
