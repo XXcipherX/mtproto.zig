@@ -624,6 +624,10 @@ Notes:
 ## Stability Harness
 
 `connection_stability_check.py` is useful for leak-like regressions after churn and idle pressure.
+`PASS` requires successful connections in every idle cycle and during churn,
+plus a live TCP listener after the run. With `--pid`, the same process must remain
+alive throughout and every `/proc` and TCP snapshot must be readable. Allow enough
+file descriptors for the launcher to collect snapshots while it holds the test sockets.
 
 Example:
 

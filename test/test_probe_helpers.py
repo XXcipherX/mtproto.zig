@@ -13,6 +13,31 @@ class ProbeHelperTests(unittest.TestCase):
         self.assertFalse(stability.has_stats(stability.ProcStats(1, None, 1, 1)))
         self.assertTrue(stability.has_stats(stability.ProcStats(1, 2, 3, 4)))
 
+    def test_proc_start_time_handles_spaces_and_parentheses_in_process_name(self):
+        stat = b"123 (mtproto (worker)) S " + b"0 " * 18 + b"456 0"
+        with patch.object(stability.Path, "read_bytes", return_value=stat):
+            self.assertEqual(stability.process_start_time(123), 456)
+
+    def test_snapshot_rejects_a_reused_pid_or_incomplete_metrics(self):
+        cases = [
+            (456, stability.ProcStats(1, 2, 3, 4), "changed"),
+            (123, stability.ProcStats(None, 2, 3, 4), "incomplete"),
+        ]
+        for start_time, stats, message in cases:
+            with self.subTest(message=message):
+                with patch.object(stability, "process_start_time", return_value=start_time):
+                    with patch.object(stability, "read_proc_stats", return_value=stats):
+                        with patch.object(stability, "tcp_states", return_value={}):
+                            with self.assertRaisesRegex(stability.StabilityCheckError, message):
+                                stability.print_snapshot("after_churn", 42, 443, 123)
+
+    def test_load_only_stability_rejects_an_idle_cycle_without_connections(self):
+        args = MagicMock(pid=None, idle_cycles=1)
+        with patch.object(stability, "print_snapshot", return_value=(None, {})):
+            with patch.object(stability, "open_idle_connections", return_value=([], 1)):
+                with self.assertRaisesRegex(stability.StabilityCheckError, "no connection opened"):
+                    stability.check_stability(args)
+
     def test_fd_exhaustion_stops_idle_open_loop(self):
         for error_number in (errno.EMFILE, errno.ENFILE):
             with self.subTest(error_number=error_number):

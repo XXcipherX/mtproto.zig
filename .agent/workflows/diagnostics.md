@@ -205,6 +205,11 @@ The capacity probe reports occupied test ports and leaves their listeners runnin
 Start each benchmark profile in the foreground so its cleanup stays within the
 probe-owned process group.
 
+Stability checks with `--pid` require complete snapshots and a matching process
+start time throughout. Both modes require successful idle and churn connections
+and a reachable endpoint after settling. A failed snapshot or missing load makes
+the check exit with `FAIL`.
+
 ```bash
 # Startup banner with RAM/capacity estimate
 ssh root@<SERVER_IP> 'journalctl -u mtproto-proxy -n 80 --no-pager'
