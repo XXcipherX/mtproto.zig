@@ -1,64 +1,72 @@
 #!/bin/bash
-set -eo pipefail
 
-NEW_IP="${1:-}"
+# Also sourced by ipv6-hop.sh. Credentials and the domain come from the caller.
+cloudflare_lookup_record() {
+    local type="$1" response
+    response="$(curl -fsS --max-time 15 --get \
+        "https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/dns_records" \
+        -H "Authorization: Bearer ${CF_TOKEN}" \
+        --data-urlencode "type=${type}" --data-urlencode "name=${DNS_NAME}")" || return
+    jq -ce '
+        if .success == true and (.result | type == "array") then .result[0] // {}
+        else error("Cloudflare DNS lookup failed")
+        end
+    ' <<< "$response"
+}
 
-if [ -z "$NEW_IP" ]; then
-    echo "Usage: $0 <new_ip>"
-    exit 1
-fi
-
-# Load variables if .env exists
-if [ -f .env ]; then
-    set -a
-    source .env
-    set +a
-fi
-
-DNS_NAME="${DNS_NAME:-}"
-
-if [ -z "${CF_TOKEN:-}" ] || [ -z "${CF_ZONE:-}" ]; then
-    echo "WARNING: CF_TOKEN or CF_ZONE not set in .env. Skipping DNS update."
-    exit 0
-fi
-
-if [ -z "$DNS_NAME" ]; then
-    echo "ERROR: DNS_NAME is not set. Add DNS_NAME=proxy.example.com to .env."
-    exit 1
-fi
-
-if [[ ! "$DNS_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
-    echo "ERROR: invalid DNS_NAME: $DNS_NAME"
-    exit 1
-fi
-
-IFS=. read -r ip_a ip_b ip_c ip_d <<< "$NEW_IP"
-for octet in "$ip_a" "$ip_b" "$ip_c" "$ip_d"; do
-    if [[ ! "$octet" =~ ^[0-9]+$ ]] || (( octet > 255 )); then
-        echo "ERROR: invalid IPv4 address: $NEW_IP"
-        exit 1
+cloudflare_write_record() {
+    local type="$1" address="$2" record="$3" id body response method=POST
+    local url="https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/dns_records"
+    id="$(jq -er '.id // ""' <<< "$record")" || return
+    if [[ -n "$id" ]]; then
+        method=PUT
+        url+="/$id"
     fi
-done
+    body="$(jq -cn --arg type "$type" --arg name "$DNS_NAME" --arg content "$address" \
+        '{type: $type, name: $name, content: $content, ttl: 60, proxied: false}')" || return
+    response="$(curl -fsS --max-time 15 -X "$method" "$url" \
+        -H "Authorization: Bearer ${CF_TOKEN}" -H "Content-Type: application/json" \
+        --data "$body")" || return
+    jq -e '.success == true' <<< "$response" >/dev/null
+}
 
-echo "Updating $DNS_NAME A record to $NEW_IP..."
+update_ipv4_dns() {
+    local new_ip="${1:-}" octet ip_a ip_b ip_c ip_d record
+    if [[ -z "$new_ip" ]]; then
+        echo "Usage: $0 <new_ip>" >&2
+        return 1
+    fi
 
-RECORD_ID=$(curl -s -X GET \
-    "https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/dns_records?type=A&name=${DNS_NAME}" \
-    -H "Authorization: Bearer ${CF_TOKEN}" \
-    -H "Content-Type: application/json" \
-    | grep -oE '"id":"[^"]+"' | head -1 | cut -d'"' -f4)
+    if [[ -f .env ]]; then
+        # shellcheck source=/dev/null
+        source .env
+    fi
+    if [[ -z "${CF_TOKEN:-}" || -z "${CF_ZONE:-}" ]]; then
+        echo "WARNING: CF_TOKEN or CF_ZONE not set in .env. Skipping DNS update." >&2
+        return 0
+    fi
+    if [[ ! "${DNS_NAME:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        echo "ERROR: set DNS_NAME to a valid hostname" >&2
+        return 1
+    fi
+    if [[ ! "$new_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo "ERROR: invalid IPv4 address: $new_ip" >&2
+        return 1
+    fi
+    IFS=. read -r ip_a ip_b ip_c ip_d <<< "$new_ip"
+    for octet in "$ip_a" "$ip_b" "$ip_c" "$ip_d"; do
+        if (( 10#$octet > 255 )); then
+            echo "ERROR: invalid IPv4 address: $new_ip" >&2
+            return 1
+        fi
+    done
 
-if [ -z "$RECORD_ID" ]; then
-    echo "Creating new A record..."
-    curl -s -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/dns_records" \
-        -H "Authorization: Bearer ${CF_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "{\"type\":\"A\",\"name\":\"${DNS_NAME}\",\"content\":\"${NEW_IP}\",\"ttl\":60,\"proxied\":false}" > /dev/null
-else
-    echo "Updating existing A record ($RECORD_ID)..."
-    curl -s -X PUT "https://api.cloudflare.com/client/v4/zones/${CF_ZONE}/dns_records/${RECORD_ID}" \
-        -H "Authorization: Bearer ${CF_TOKEN}" \
-        -H "Content-Type: application/json" \
-        --data "{\"type\":\"A\",\"name\":\"${DNS_NAME}\",\"content\":\"${NEW_IP}\",\"ttl\":60,\"proxied\":false}" > /dev/null
+    record="$(cloudflare_lookup_record A)" || return
+    cloudflare_write_record A "$new_ip" "$record" || return
+    echo "DNS A record updated for $DNS_NAME to $new_ip"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    set -eo pipefail
+    update_ipv4_dns "$@"
 fi
-echo "DNS A record updated successfully!"

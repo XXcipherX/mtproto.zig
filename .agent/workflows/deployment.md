@@ -331,7 +331,7 @@ Self-domain masking notes:
 - `MASK_SET_PUBLIC_IP=0` skips rewriting `[server].public_ip`; otherwise `setup_masking.sh` sets it to the masking domain.
 - Cloudflare records for the proxy domain must be DNS-only, not proxied.
 
-IPv6 hopping installed by both source and Docker Compose installers is a root cron job that calls `ipv6-hop.sh` without arguments every five minutes, causing an unconditional rotation. `ipv6-hop.sh --auto` is instead a long-running foreground ban-detection loop and is not enabled by the installers.
+Both installers schedule `ipv6-hop.sh` as a root cron job every five minutes. Before updating AAAA, the script waits for the new address to become usable. A failed or unconfirmed DNS write leaves the address installed and the candidate pending for retry. After confirmation, the previous address remains valid for its DNS TTL. The separate `--auto` loop checks the ban heuristic and also retries pending rotations. Both DNS helpers require `curl` and `jq`.
 
 The tracked `deploy/compose.yml` is a minimal proxy/optional-WEB example. Both it and `deploy/install_docker_compose.sh` set soft/hard `nofile=65535` for the proxy and WEB relay. The installer generates the operational `/opt/mtproto-proxy/compose.yml` with Caddy and install-specific settings.
 
