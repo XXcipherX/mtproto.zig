@@ -158,6 +158,7 @@ pub const MiddleProxyContext = struct {
     s2c_len: usize = 0,
     s2c_decrypted_len: usize = 0,
     s2c_small_drains: u8 = 0,
+    s2c_closed: bool = false,
     /// Set only while parsing an RPC_PROXY_ANS frame so relay error logs can
     /// include the advisory flags without exposing payload or secret data.
     diagnostic_proxy_ans_flags: ?u32 = null,
@@ -611,13 +612,14 @@ pub const MiddleProxyContext = struct {
 
     /// Takes raw AES-CBC bytes from DC, decrypts them block by block, parses MTProtoFrames,
     /// strips RPC_PROXY_ANS, and writes the inner payload into `out_buf`.
+    /// RPC_CLOSE_EXT sets `s2c_closed` and returns all payload preceding it.
     pub fn decapsulateS2C(self: *MiddleProxyContext, dc_chunk: []const u8, out_buf: []u8) ![]u8 {
         self.diagnostic_proxy_ans_flags = null;
         self.diagnostic_unexpected_proxy_ans_flags = null;
         const total_input_len = try std.math.add(usize, self.s2c_len, dc_chunk.len);
         var remaining = dc_chunk;
         var written: usize = 0;
-        while (remaining.len > 0) {
+        while (remaining.len > 0 and !self.s2c_closed) {
             // Frames need not start on a CBC boundary. At most 15 bytes beyond
             // the frame cap are needed to decrypt the block containing its end.
             const space = self.buffer_limit + limits.middle_proxy_cbc_lookahead_bytes - self.s2c_len;
@@ -703,7 +705,10 @@ pub const MiddleProxyContext = struct {
             } else if (payload.len >= 4 and std.mem.eql(u8, payload[0..4], &rpc_close_ext)) {
                 if (payload.len != 12) return error.BadMiddleProxyPayload;
                 if (!std.mem.eql(u8, payload[4..12], &self.conn_id)) return error.BadMiddleProxyConnId;
-                return error.ConnectionReset;
+                self.s2c_closed = true;
+                self.s2c_len = 0;
+                self.s2c_decrypted_len = 0;
+                return out_buf[0..out_pos];
             } else if (payload.len >= 4 and std.mem.eql(u8, payload[0..4], &rpc_proxy_ans)) {
                 // RPC_PROXY_ANS format: type(4) + flags(4) + conn_id(8) + conn_data
                 if (payload.len < 16) return error.BadMiddleProxyPayload;
@@ -775,7 +780,7 @@ pub const MiddleProxyContext = struct {
                     out_pos += pad_len;
                 }
             }
-            // Ignore other RPC types (e.g. RPC_SIMPLE_ACK, RPC_CLOSE_EXT)
+            // Ignore other RPC types.
 
             parse_pos = frame_end;
         }
@@ -1841,6 +1846,35 @@ fn writeTestProxyAnswer(frame_buf: []u8, seq: i32, conn_id: [8]u8) void {
     @memcpy(frame_buf[16..24], &conn_id);
     @memset(frame_buf[24 .. frame_buf.len - 4], 0x42);
     std.mem.writeInt(u32, frame_buf[frame_buf.len - 4 ..][0..4], crc32(frame_buf[0 .. frame_buf.len - 4]), .little);
+}
+
+test "middle proxy delivers answers before a logical close across TCP reads" {
+    const key: [32]u8 = @splat(0);
+    const iv: [16]u8 = @splat(0);
+    for ([_]usize{ 64, 32, 47 }) |split| {
+        var ctx = try testStreamContext(.intermediate, 64 * 1024);
+        defer ctx.deinit();
+        var wire: [64]u8 = undefined;
+        writeTestProxyAnswer(wire[0..32], 0, ctx.conn_id);
+        const close = wire[32..56];
+        std.mem.writeInt(u32, close[0..4], close.len, .little);
+        std.mem.writeInt(i32, close[4..8], 1, .little);
+        @memcpy(close[8..12], &rpc_close_ext);
+        @memcpy(close[12..20], &ctx.conn_id);
+        std.mem.writeInt(u32, close[20..24], crc32(close[0..20]), .little);
+        std.mem.writeInt(u32, wire[56..60], 4, .little);
+        std.mem.writeInt(u32, wire[60..64], 4, .little);
+        var enc = crypto.AesCbc.init(&key, &iv);
+        try enc.encryptInPlace(&wire);
+
+        var out: [64]u8 = undefined;
+        const first = try ctx.decapsulateS2C(wire[0..split], &out);
+        try std.testing.expectEqual(split == wire.len, ctx.s2c_closed);
+        const second = try ctx.decapsulateS2C(wire[split..], out[first.len..]);
+        try std.testing.expect(ctx.s2c_closed);
+        try std.testing.expect(ctx.s2cAtFrameBoundary());
+        try std.testing.expectEqualSlices(u8, &.{ 4, 0, 0, 0, 0x42, 0x42, 0x42, 0x42 }, out[0 .. first.len + second.len]);
+    }
 }
 
 test "middle proxy consumes near-cap frames across coalesced TCP reads" {

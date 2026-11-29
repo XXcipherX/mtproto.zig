@@ -2952,7 +2952,7 @@ const EventLoop = struct {
         if (getsockoptErrorFd(slot.upstream_fd)) |_| {} else |err| {
             const failed_kind = slot.upstream_kind;
             const failed_addr = slot.current_upstream_addr;
-            self.cleanupFailedUpstreamConnect(slot);
+            self.closeUpstream(slot);
 
             if (failed_kind == .dc and self.tryNextDcEndpoint(slot, err, failed_addr)) {
                 return;
@@ -3020,7 +3020,7 @@ const EventLoop = struct {
         return runtime_time.monotonicNano() + (@as(i128, @intCast(delay_ms)) * std.time.ns_per_ms);
     }
 
-    fn cleanupFailedUpstreamConnect(self: *EventLoop, slot: *ConnectionSlot) void {
+    fn closeUpstream(self: *EventLoop, slot: *ConnectionSlot) void {
         if (!isInvalidFd(slot.upstream_fd)) {
             const fd = slot.upstream_fd;
             _ = self.delSlotFd(slot, .upstream) catch {};
@@ -3411,6 +3411,18 @@ const EventLoop = struct {
 
     fn relayClientToUpstream(self: *EventLoop, slot: *ConnectionSlot) void {
         if (slot.hasUpstreamPending()) return;
+        if (slot.middle_ctx) |*mp| {
+            if (mp.s2c_closed) {
+                // Drain unsolicited client bytes while the final reply and FIN
+                // leave the socket. The normal idle deadline still applies.
+                const n = readSlotFd(slot, slot.client_fd, &self.relay_read_scratch) catch |err| {
+                    if (err != error.WouldBlock) self.closeSlot(slot, "client read after MiddleProxy close failed");
+                    return;
+                };
+                if (n == 0) self.noteRelayReadEof(slot, .client);
+                return;
+            }
+        }
         if (slot.client_transport == .direct_obfuscated) {
             self.relayObfuscatedClientToUpstream(slot);
             return;
@@ -3486,6 +3498,7 @@ const EventLoop = struct {
                 self.noteServerRelayPayload(slot, slot.last_activity_ms);
             }
         }
+        self.finishMiddleProxyS2c(slot);
     }
 
     fn relayObfuscatedClientToUpstream(self: *EventLoop, slot: *ConnectionSlot) void {
@@ -3580,6 +3593,7 @@ const EventLoop = struct {
             };
             if (payload.len == 0) {
                 slot.last_activity_ms = runtime_time.monotonicMilli();
+                self.finishMiddleProxyS2c(slot);
                 return;
             }
             if (slot.client_encryptor) |*encryptor| encryptor.apply(payload);
@@ -3602,6 +3616,20 @@ const EventLoop = struct {
 
         slot.last_activity_ms = runtime_time.monotonicMilli();
         self.noteServerRelayPayload(slot, slot.last_activity_ms);
+        self.finishMiddleProxyS2c(slot);
+    }
+
+    fn finishMiddleProxyS2c(self: *EventLoop, slot: *ConnectionSlot) void {
+        const mp = if (slot.middle_ctx) |*ctx| ctx else return;
+        if (!mp.s2c_closed) return;
+        self.closeUpstream(slot);
+        slot.upstream_write_shutdown = true;
+        self.noteRelayReadEof(slot, .upstream);
+        // The current event belongs to the upstream fd we just removed.
+        // Arm client flushing here before dispatch discards that stale event.
+        if (slot.phase != .idle) self.syncInterests(slot) catch {
+            self.closeSlot(slot, "interest sync after MiddleProxy close failed");
+        };
     }
 
     fn relayRawClientToUpstream(self: *EventLoop, slot: *ConnectionSlot) void {
@@ -3881,7 +3909,7 @@ const EventLoop = struct {
     /// Keep the client handshake, route plan and handshake reservation intact.
     /// All fd, queue, CBC and RPC state below belongs to one MP attempt only.
     fn resetMiddleProxyAttempt(self: *EventLoop, slot: *ConnectionSlot) void {
-        self.cleanupFailedUpstreamConnect(slot);
+        self.closeUpstream(slot);
         self.setMiddleProxyStep(slot, .none);
         slot.mp_auth_started_at_ms = 0;
         if (slot.middle_ctx) |*mp| mp.deinit();
@@ -4014,7 +4042,7 @@ const EventLoop = struct {
         {
             const failed_kind = slot.upstream_kind;
             const failed_addr = slot.current_upstream_addr;
-            self.cleanupFailedUpstreamConnect(slot);
+            self.closeUpstream(slot);
             if (failed_kind == .dc and self.tryNextDcEndpoint(slot, error.ConnectionTimedOut, failed_addr)) return;
             if (failed_kind == .mask and self.tryNextMaskEndpoint(slot, error.ConnectionTimedOut, failed_addr)) return;
             self.closeSlot(slot, "dc connect timeout");
@@ -4261,7 +4289,7 @@ const EventLoop = struct {
         if (already_closed) return;
 
         const at_frame_boundary = switch (role) {
-            .client => clientRelayAtFrameBoundary(slot),
+            .client => (if (slot.middle_ctx) |*mp| mp.s2c_closed else false) or clientRelayAtFrameBoundary(slot),
             .upstream => upstreamRelayAtFrameBoundary(slot),
         };
         if (!at_frame_boundary) {
