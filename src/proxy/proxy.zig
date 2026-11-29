@@ -322,6 +322,7 @@ pub const ProxyState = struct {
     middle_proxy_previous_secret_len: usize,
     middle_proxy_previous_secret_version: u64,
     middle_proxy_nat_ip4: ?[4]u8,
+    middle_proxy_nat_pinned: bool,
     middle_proxy_updater_stop: std.atomic.Value(bool),
     middle_proxy_refresh_requested: std.atomic.Value(bool),
     middle_proxy_updater_thread: ?std.Thread,
@@ -494,6 +495,7 @@ pub const ProxyState = struct {
             .middle_proxy_previous_secret_len = 0,
             .middle_proxy_previous_secret_version = 0,
             .middle_proxy_nat_ip4 = detected_nat_ip4,
+            .middle_proxy_nat_pinned = detected_nat_ip4 != null,
             .middle_proxy_updater_stop = std.atomic.Value(bool).init(false),
             .middle_proxy_refresh_requested = std.atomic.Value(bool).init(false),
             .middle_proxy_updater_thread = null,
@@ -976,7 +978,7 @@ pub const ProxyState = struct {
 
     fn middleProxyUpdaterMain(self: *ProxyState) void {
         if (self.config.requiresMiddleProxyRuntime()) {
-            self.ensureMiddleProxyNatIp() catch |err| {
+            self.refreshMiddleProxyNatIp() catch |err| {
                 if (err == error.UpdateCancelled or self.middle_proxy_updater_stop.load(.acquire)) return;
                 log.warn("Initial middle-proxy NAT IP discovery failed: {any}", .{err});
             };
@@ -992,7 +994,7 @@ pub const ProxyState = struct {
 
         while (self.waitMiddleProxyUpdatePeriod()) {
             if (self.config.requiresMiddleProxyRuntime()) {
-                self.ensureMiddleProxyNatIp() catch |err| {
+                self.refreshMiddleProxyNatIp() catch |err| {
                     if (err == error.UpdateCancelled or self.middle_proxy_updater_stop.load(.acquire)) return;
                     log.warn("Middle-proxy NAT IP discovery failed: {any}", .{err});
                 };
@@ -1005,11 +1007,8 @@ pub const ProxyState = struct {
         }
     }
 
-    fn ensureMiddleProxyNatIp(self: *ProxyState) !void {
-        self.middle_proxy_lock.lock();
-        const already_known = self.middle_proxy_nat_ip4 != null;
-        self.middle_proxy_lock.unlock();
-        if (already_known or self.middle_proxy_updater_stop.load(.acquire)) return;
+    fn refreshMiddleProxyNatIp(self: *ProxyState) !void {
+        if (self.middle_proxy_nat_pinned or self.middle_proxy_updater_stop.load(.acquire)) return;
 
         // An AWG config file only describes a possible tunnel. Its Endpoint is the
         // MiddleProxy egress address only while this process actually runs inside the
@@ -1036,15 +1035,7 @@ pub const ProxyState = struct {
         }
 
         const ip = selectDetectedMiddleProxyNatIpv4(tunnel_active, awg_ip, public_ip) orelse return;
-        if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
-
-        self.middle_proxy_lock.lock();
-        if (self.middle_proxy_updater_stop.load(.acquire)) {
-            self.middle_proxy_lock.unlock();
-            return error.UpdateCancelled;
-        }
-        if (self.middle_proxy_nat_ip4 == null) self.middle_proxy_nat_ip4 = ip;
-        self.middle_proxy_lock.unlock();
+        if (!try self.publishMiddleProxyNatIp(ip)) return;
 
         var ip_buf: [16]u8 = undefined;
         if (tunnel_active and awg_ip != null) {
@@ -1052,6 +1043,18 @@ pub const ProxyState = struct {
         } else {
             log.info("Detected public-egress IPv4 for middle-proxy NAT translation: {s}", .{formatIpv4Bytes(ip, &ip_buf)});
         }
+    }
+
+    fn publishMiddleProxyNatIp(self: *ProxyState, ip: [4]u8) !bool {
+        self.middle_proxy_lock.lock();
+        defer self.middle_proxy_lock.unlock();
+        if (self.middle_proxy_updater_stop.load(.acquire)) return error.UpdateCancelled;
+        if (self.middle_proxy_nat_pinned) return false;
+        if (self.middle_proxy_nat_ip4) |previous| {
+            if (std.mem.eql(u8, &previous, &ip)) return false;
+        }
+        self.middle_proxy_nat_ip4 = ip;
+        return true;
     }
 
     fn refreshMaskAddresses(self: *ProxyState) void {
@@ -6989,6 +6992,31 @@ const MiddleProxyMetadataRace = struct {
         }
     }
 };
+
+test "MiddleProxy NAT refresh replaces the automatic address and preserves a pinned address" {
+    const allocator = std.testing.allocator;
+    var cfg = Config{
+        .users = std.StringHashMap([16]u8).init(allocator),
+        .direct_users = std.StringHashMap(void).init(allocator),
+        .mask = false,
+    };
+    defer cfg.deinit(allocator);
+    const first_ip = [4]u8{ 192, 0, 2, 1 };
+    const next_ip = [4]u8{ 192, 0, 2, 2 };
+    var automatic = try ProxyState.init(allocator, std.testing.io, cfg);
+    defer automatic.deinit();
+    try std.testing.expect(try automatic.publishMiddleProxyNatIp(first_ip));
+    const first_snapshot = automatic.getMiddleProxySnapshot(203, true);
+    try std.testing.expect(try automatic.publishMiddleProxyNatIp(next_ip));
+    try std.testing.expectEqual(first_ip, first_snapshot.nat_ip4.?);
+    try std.testing.expectEqual(next_ip, automatic.getMiddleProxySnapshot(203, true).nat_ip4.?);
+
+    cfg.middle_proxy_nat_ip = try allocator.dupe(u8, "192.0.2.1");
+    var pinned = try ProxyState.init(allocator, std.testing.io, cfg);
+    defer pinned.deinit();
+    try std.testing.expect(!try pinned.publishMiddleProxyNatIp(next_ip));
+    try std.testing.expectEqual(first_ip, pinned.getMiddleProxySnapshot(203, true).nat_ip4.?);
+}
 
 test "MiddleProxy route snapshots remain synchronized across workers" {
     var cfg = Config{
