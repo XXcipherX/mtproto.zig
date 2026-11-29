@@ -66,6 +66,18 @@ is_true() {
     esac
 }
 
+# Publish a complete private file without opening the live path for writing.
+write_private_file() {
+    local destination="$1" owner="$2" mode="$3" temporary
+    temporary="$(mktemp "${destination}.XXXXXX")" || return 1
+    if cat > "$temporary" && chown "$owner" "$temporary" && chmod "$mode" "$temporary" &&
+        mv -fT -- "$temporary" "$destination"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
 secure_runtime_files() {
     if [[ -f "$INSTALL_DIR/config.toml" ]]; then
         chown mtproto:mtproto "$INSTALL_DIR/config.toml"
@@ -270,6 +282,12 @@ cp -R "$TMPBUILD/deploy/monitor/static/." "$INSTALL_DIR/monitor/static/"
 chmod +x "$INSTALL_DIR"/*.sh
 chmod +x "$INSTALL_DIR/monitor/install.sh"
 
+# Create the service account before publishing a config owned by it.
+if ! id -u mtproto &>/dev/null; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin mtproto
+    ok "Created system user 'mtproto'"
+fi
+
 # ── Generate config (if not exists) ─────────────────────────
 if [[ ! -f "$INSTALL_DIR/config.toml" ]]; then
     SECRET=$(openssl rand -hex 16)
@@ -288,7 +306,7 @@ if [[ ! -f "$INSTALL_DIR/config.toml" ]]; then
     fi
     [[ "$TLS_DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || fail "Invalid masking domain: ${TLS_DOMAIN}"
 
-    cat > "$INSTALL_DIR/config.toml" << EOF
+    write_private_file "$INSTALL_DIR/config.toml" mtproto:mtproto 0640 << EOF
 [server]
 port = 443
 max_connections = 512
@@ -312,11 +330,6 @@ else
     TLS_DOMAIN="${MASK_DOMAIN:-$(get_config_value "$INSTALL_DIR/config.toml" "censorship" "tls_domain" "wb.ru")}"
 fi
 
-# ── Create service user ─────────────────────────────────────
-if ! id -u mtproto &>/dev/null; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin mtproto
-    ok "Created system user 'mtproto'"
-fi
 secure_runtime_files
 
 # ── Install systemd service ─────────────────────────────────
@@ -406,14 +419,13 @@ if [[ -n "${CF_TOKEN:-}" && -n "${CF_ZONE:-}" ]]; then
         chmod +x "$INSTALL_DIR/ipv6-hop.sh"
 
         # Save credentials and routing settings securely for cron/systemd contexts.
-        cat > "$INSTALL_DIR/env.sh" << EOF
+        write_private_file "$INSTALL_DIR/env.sh" root:root 0600 << EOF
 export CF_TOKEN="${CF_TOKEN}"
 export CF_ZONE="${CF_ZONE}"
 export DNS_NAME="${DNS_NAME}"
 export IPV6_PREFIX="${IPV6_PREFIX}"
 export IPV6_INTERFACE="${IPV6_INTERFACE:-eth0}"
 EOF
-        chmod 600 "$INSTALL_DIR/env.sh"
 
         # Set up cron job (every 5 minutes)
         cat > /etc/cron.d/mtproto-ipv6 << EOF

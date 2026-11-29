@@ -390,8 +390,20 @@ EOF
     ok "Systemd wrapper ready: ${SERVICE_NAME}.service"
 }
 
+# Publish a complete root-only file without opening the live path for writing.
+write_private_file() {
+    local destination="$1" temporary
+    temporary="$(mktemp "${destination}.XXXXXX")" || return 1
+    if cat > "$temporary" && chown root:root "$temporary" && chmod 0600 "$temporary" &&
+        mv -fT -- "$temporary" "$destination"; then
+        return 0
+    fi
+    rm -f -- "$temporary"
+    return 1
+}
+
 write_config_if_missing() {
-    local mask_bool use_middle_proxy_bool
+    local mask_bool use_middle_proxy_bool mask_port_line=""
 
     if [[ -f "$CONFIG_FILE" ]]; then
         ok "Config already exists, keeping ${CONFIG_FILE}"
@@ -415,8 +427,9 @@ write_config_if_missing() {
     PUBLIC_IP="${PUBLIC_IP:-$TLS_DOMAIN}"
     use_middle_proxy_bool="$(bool_literal "$USE_MIDDLE_PROXY")"
     mask_bool="$(bool_literal "$ENABLE_MASKING")"
+    if is_true "$ENABLE_MASKING"; then mask_port_line="mask_port = ${MASK_PORT}"$'\n'; fi
 
-    cat > "$CONFIG_FILE" <<EOF
+    write_private_file "$CONFIG_FILE" <<EOF
 [general]
 use_middle_proxy = ${use_middle_proxy_bool}
 
@@ -431,20 +444,10 @@ handshake_timeout_sec = 15
 tls_domain = "${TLS_DOMAIN}"
 mask = ${mask_bool}
 fast_mode = true
-EOF
-
-    if is_true "$ENABLE_MASKING"; then
-        cat >> "$CONFIG_FILE" <<EOF
-mask_port = ${MASK_PORT}
-EOF
-    fi
-
-    cat >> "$CONFIG_FILE" <<EOF
-
+${mask_port_line}
 [access.users]
 user = "${SECRET}"
 EOF
-    chmod 600 "$CONFIG_FILE"
     ok "Generated ${CONFIG_FILE}"
 }
 
@@ -559,14 +562,13 @@ setup_ipv6_hopping() {
             return
         fi
 
-        cat > "${INSTALL_DIR}/env.sh" <<EOF
+        write_private_file "${INSTALL_DIR}/env.sh" <<EOF
 export CF_TOKEN="${CF_TOKEN}"
 export CF_ZONE="${CF_ZONE}"
 export DNS_NAME="${DNS_NAME}"
 export IPV6_PREFIX="${IPV6_PREFIX}"
 export IPV6_INTERFACE="${IPV6_INTERFACE:-eth0}"
 EOF
-        chmod 600 "${INSTALL_DIR}/env.sh"
 
         cat > /etc/cron.d/mtproto-ipv6 <<EOF
 */5 * * * * root ${INSTALL_DIR}/ipv6-hop.sh >> /var/log/mtproto-ipv6-hop.log 2>&1

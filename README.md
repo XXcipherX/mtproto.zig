@@ -357,6 +357,8 @@ curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/in
 ```
 
 The script is **idempotent**: it rebuilds from latest source, replaces the binary, and preserves your existing `config.toml`. Host installs keep `config.toml` as `mtproto:mtproto` with mode `0640`; `env.sh` stays root-only (`0600`) and is untouched unless you rerun install with new `CF_TOKEN` / `CF_ZONE` / `IPV6_PREFIX` settings. User secrets and connection links remain unchanged.
+Both installers write new configuration and IPv6 credentials to private files
+before atomically publishing them. New Compose configs are root-owned (`0600`).
 
 Every source install/update sets `/opt/mtproto-proxy` and its proxy binary to
 `root:root`, mode `0755`, so the `mtproto` services can traverse the directory and
