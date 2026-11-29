@@ -148,6 +148,7 @@ const tunnel_mask_gateway_ip = "10.200.200.1";
 const min_nofile_soft: usize = 65535;
 const mp_handshake_frame_buf_size = middle_proxy_handshake.frame_buf_size;
 const relay_read_scratch_size: usize = limits.relay_read_scratch_bytes;
+const max_fragmented_hello_wire: usize = 2 * relay_read_scratch_size;
 const pipelined_initial_capacity: usize = 4096;
 pub const default_managed_buffer_limit_bytes: u64 = 64 * 1024 * 1024;
 const min_worker_managed_bytes: u64 = 8 * 1024 * 1024;
@@ -2301,7 +2302,8 @@ const EventLoop = struct {
         }
 
         const record_len = std.mem.readInt(u16, slot.tls_hdr_buf[3..5], .big);
-        if (record_len < constants.min_tls_client_hello_size or record_len > constants.max_tls_plaintext_size) {
+        const min_record_len: usize = if (self.state.web_mask_dns != null) 1 else constants.min_tls_client_hello_size;
+        if (record_len < min_record_len or record_len > constants.max_tls_plaintext_size) {
             self.startMasking(slot, slot.tls_hdr_buf[0..], .invalid_tls_length) catch {
                 self.closeSlot(slot, "bad tls length");
             };
@@ -2356,26 +2358,42 @@ const EventLoop = struct {
         self.finishParsedClientHandshake(slot, result);
     }
 
-    fn readClientHelloBody(self: *EventLoop, slot: *ConnectionSlot) void {
+    fn readClientHelloRecordBody(self: *EventLoop, slot: *ConnectionSlot) bool {
         const hello_buf = slot.clientHelloBuf();
+        const end = slot.client_hello_len;
+        const start = end - slot.tls_body_len;
 
         while (slot.tls_body_pos < slot.tls_body_len) {
-            const off = tls_header_len + slot.tls_body_pos;
-            const end = tls_header_len + slot.tls_body_len;
+            const off = start + slot.tls_body_pos;
             const n = readSlotFd(slot, slot.client_fd, hello_buf[off..end]) catch |err| {
-                if (err == error.WouldBlock) return;
+                if (err == error.WouldBlock) return false;
                 self.closeSlot(slot, "client hello body read error");
-                return;
+                return false;
             };
             if (n == 0) {
                 self.closeSlot(slot, "client eof during client hello");
-                return;
+                return false;
             }
             slot.tls_body_pos += @intCast(n);
             slot.last_activity_ms = runtime_time.monotonicMilli();
         }
+        return true;
+    }
 
-        const client_hello = hello_buf[0..slot.client_hello_len];
+    fn readClientHelloBody(self: *EventLoop, slot: *ConnectionSlot) void {
+        if (slot.client_hello_fragment_bytes != 0) return self.readClientHelloFragments(slot);
+        if (!self.readClientHelloRecordBody(slot)) return;
+
+        const client_hello = slot.clientHelloBuf()[0..slot.client_hello_len];
+        const payload = client_hello[tls_header_len..];
+        if (self.state.web_mask_dns != null and payload.len != 0 and payload[0] == 0x01 and
+            (tls.clientHelloMessageLength(payload) orelse tls.handshake_header_len) > payload.len)
+        {
+            slot.client_hello_fragment_bytes = payload.len;
+            slot.tls_hdr_pos = 0;
+            slot.tls_body_len = 0;
+            return self.readClientHelloFragments(slot);
+        }
 
         const sni = switch (tls.inspectSni(client_hello)) {
             .found => |value| value,
@@ -2393,19 +2411,7 @@ const EventLoop = struct {
             },
         };
         if (!std.ascii.eqlIgnoreCase(sni, self.state.config.tls_domain)) {
-            var mask_cause: MaskCause = .sni_mismatch;
-            if (self.state.web_mask_dns != null) {
-                if (self.state.config.web.domain) |web_domain| {
-                    if (std.ascii.eqlIgnoreCase(sni, web_domain)) {
-                        slot.mask_send_proxy_header = true;
-                        slot.web_carrier = true;
-                        mask_cause = .web_carrier;
-                    }
-                }
-            }
-            self.startMasking(slot, client_hello, mask_cause) catch {
-                self.closeSlot(slot, "tls sni mismatch");
-            };
+            self.maskClientHello(slot, sni, .sni_mismatch);
             return;
         }
 
@@ -2510,6 +2516,83 @@ const EventLoop = struct {
             slot.server_hello_off = server_hello.len;
             self.advanceServerHelloWrite(slot);
         }
+    }
+
+    fn readClientHelloFragments(self: *EventLoop, slot: *ConnectionSlot) void {
+        while (true) {
+            if (slot.tls_body_len != 0) {
+                if (!self.readClientHelloRecordBody(slot)) return;
+                slot.client_hello_fragment_bytes += slot.tls_body_len;
+                slot.tls_body_len = 0;
+            }
+
+            const wire = slot.clientHelloBuf()[0..slot.client_hello_len];
+            if (slot.client_hello_fragment_bytes >= tls.handshake_header_len) {
+                var header: [tls.handshake_header_len]u8 = undefined;
+                tls.copyHandshakePayload(wire, &header);
+                const needed = tls.clientHelloMessageLength(&header) orelse unreachable;
+                if (needed > self.relay_read_scratch.len) return self.maskClientHello(slot, null, .oversized_client_hello);
+                if (slot.client_hello_fragment_bytes >= needed) {
+                    const message = self.relay_read_scratch[0..needed];
+                    defer std.crypto.secureZero(u8, message);
+                    tls.copyHandshakePayload(wire, message);
+                    return switch (tls.inspectClientHelloMessage(message)) {
+                        .found => |sni| self.maskClientHello(slot, sni, .fragmented_client_hello),
+                        .missing => self.maskClientHello(slot, null, .missing_sni),
+                        .malformed => self.maskClientHello(slot, null, .malformed_client_hello),
+                    };
+                }
+            }
+
+            while (slot.tls_hdr_pos < tls_header_len) {
+                const n = readSlotFd(slot, slot.client_fd, slot.tls_hdr_buf[slot.tls_hdr_pos..]) catch |err| {
+                    if (err == error.WouldBlock) return;
+                    self.closeSlot(slot, "client hello continuation header read error");
+                    return;
+                };
+                if (n == 0) {
+                    self.closeSlot(slot, "client eof during client hello");
+                    return;
+                }
+                slot.tls_hdr_pos += @intCast(n);
+                slot.last_activity_ms = runtime_time.monotonicMilli();
+            }
+
+            const record_len = std.mem.readInt(u16, slot.tls_hdr_buf[3..5], .big);
+            const valid_record = tls.isTlsHandshake(&slot.tls_hdr_buf) and
+                record_len != 0 and record_len <= constants.max_tls_plaintext_size;
+            const within_limit = wire.len + tls_header_len + record_len <= max_fragmented_hello_wire;
+            const body_len: u16 = if (valid_record and within_limit) record_len else 0;
+            const tail = slot.extendClientHello(self.state.allocator, tls_header_len + body_len, max_fragmented_hello_wire + tls_header_len) catch {
+                self.closeSlot(slot, "client hello continuation allocation failed");
+                return;
+            };
+            @memcpy(tail[0..tls_header_len], &slot.tls_hdr_buf);
+            // Keep even a rejected record header in the raw prefix sent to masking.
+            if (!valid_record) return self.maskClientHello(slot, null, .malformed_client_hello);
+            if (!within_limit) return self.maskClientHello(slot, null, .oversized_client_hello);
+            slot.tls_hdr_pos = 0;
+            slot.tls_body_pos = 0;
+            slot.tls_body_len = body_len;
+        }
+    }
+
+    fn maskClientHello(self: *EventLoop, slot: *ConnectionSlot, sni: ?[]const u8, fallback: MaskCause) void {
+        var cause = fallback;
+        if (self.state.web_mask_dns != null) {
+            if (self.state.config.web.domain) |web_domain| {
+                if (sni != null and std.ascii.eqlIgnoreCase(sni.?, web_domain)) {
+                    slot.mask_send_proxy_header = true;
+                    slot.web_carrier = true;
+                    cause = .web_carrier;
+                }
+            }
+        }
+        self.startMasking(slot, slot.clientHelloBuf()[0..slot.client_hello_len], cause) catch {
+            self.closeSlot(slot, "client hello masking failed");
+            return;
+        };
+        slot.releaseClientHello(self.state.allocator);
     }
 
     fn prepareServerHello(self: *EventLoop, slot: *ConnectionSlot, offers_pq: bool, cipher: ?u16) ![]u8 {
@@ -5239,6 +5322,87 @@ test "FakeTLS size and key-share refusals mask the complete original record" {
         }
         try std.testing.expectEqualSlices(u8, original, received);
     }
+}
+
+test "WEB SNI routing forwards original fragmented TLS records after a partially read continuation" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const hostname = "web.example.test";
+    var backend = try net.listen(net.ip4(.{ 127, 0, 0, 1 }, 0), .{});
+    defer backend.deinit();
+    const address = try net.localAddress(backend.handle);
+    var cfg = Config{
+        .users = std.StringHashMap([16]u8).init(allocator),
+        .direct_users = std.StringHashMap(void).init(allocator),
+        .mask = true,
+    };
+    defer cfg.deinit(allocator);
+    cfg.web.enabled = true;
+    cfg.web.domain = try allocator.dupe(u8, hostname);
+    cfg.web.mask_backend = try allocator.print("127.0.0.1:{d}", .{address.getPort()});
+    var state = try ProxyState.init(allocator, std.testing.io, cfg);
+    defer state.deinit();
+    const control = try createWorkerEventFd();
+    defer closeFd(control);
+    const loop = try EventLoop.init(&state, backend.handle, control, 0, 1, default_managed_buffer_limit_bytes, null);
+    defer {
+        loop.deinit();
+        allocator.destroy(loop);
+    }
+
+    var message: [56 + hostname.len]u8 = @splat(0);
+    @memcpy(message[0..6], &[_]u8{ 0x01, 0, 0, message.len - 4, 0x03, 0x03 });
+    @memcpy(message[39..45], &[_]u8{ 0, 2, 0x13, 0x01, 1, 0 });
+    std.mem.writeInt(u16, message[45..47], 9 + hostname.len, .big);
+    std.mem.writeInt(u16, message[49..51], 5 + hostname.len, .big);
+    std.mem.writeInt(u16, message[51..53], 3 + hostname.len, .big);
+    std.mem.writeInt(u16, message[54..56], hostname.len, .big);
+    @memcpy(message[56..], hostname);
+    var wire: [message.len + 4 * tls_header_len]u8 = undefined;
+    var used: usize = 0;
+    var begin: usize = 0;
+    for ([_]usize{ 1, 3, 59, message.len }) |end| {
+        const record = wire[used..][0 .. tls_header_len + end - begin];
+        @memcpy(record[0..3], &[_]u8{ 0x16, 0x03, 0x03 });
+        std.mem.writeInt(u16, record[3..5], @intCast(end - begin), .big);
+        @memcpy(record[5..], message[begin..end]);
+        used += record.len;
+        begin = end;
+    }
+
+    const slot = loop.pool.acquire() orelse return error.TestUnexpectedResult;
+    const client = try relayDrainTestSocketPair();
+    defer closeFd(client[1]);
+    slot.client_fd = client[0];
+    slot.phase = .reading_tls_header;
+    slot.peer_addr = net.ip4(.{ 127, 0, 0, 1 }, 12345);
+    const split = wire.len - 2;
+    try std.testing.expectEqual(split, try writeFd(client[1], wire[0..split]));
+    loop.readTlsHeader(slot);
+    try std.testing.expectEqual(ConnectionPhase.reading_client_hello_body, slot.phase);
+    try std.testing.expectEqual(@as(usize, 59), slot.client_hello_fragment_bytes);
+    try std.testing.expectEqual(@as(usize, 2), try writeFd(client[1], wire[split..]));
+    loop.readClientHelloBody(slot);
+    try std.testing.expectEqual(MaskCause.web_carrier, slot.mask_cause);
+    try std.testing.expect(slot.web_carrier);
+    try std.testing.expectEqual(@as(usize, 0), slot.client_hello_fragment_bytes);
+
+    const accepted = try net.acceptFd(backend.handle);
+    defer closeFd(accepted.fd);
+    if (slot.phase == .connecting_upstream) loop.onUpstreamConnectComplete(slot);
+    try std.testing.expectEqual(ConnectionPhase.mask_relaying, slot.phase);
+    var header: [64]u8 = undefined;
+    const proxy_header = web_support.buildProxyV2(&header, slot.peer_addr, address);
+    var received: [header.len + wire.len]u8 = undefined;
+    const expected_len = proxy_header.len + wire.len;
+    var received_len: usize = 0;
+    while (received_len < expected_len) {
+        const n = try posix.read(accepted.fd, received[received_len..expected_len]);
+        try std.testing.expect(n > 0);
+        received_len += n;
+    }
+    try std.testing.expectEqualSlices(u8, proxy_header, received[0..proxy_header.len]);
+    try std.testing.expectEqualSlices(u8, &wire, received[proxy_header.len..expected_len]);
 }
 
 test "relay idle deadlines wake early, recompute live activity and preserve timer ordering" {

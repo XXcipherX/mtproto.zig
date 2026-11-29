@@ -50,6 +50,7 @@ pub const MaskCause = enum {
     oversized_client_hello,
     missing_sni,
     malformed_client_hello,
+    fragmented_client_hello,
     sni_mismatch,
     web_carrier,
     web_only,
@@ -193,6 +194,8 @@ pub const ConnectionSlot = struct {
     client_hello_inline: [client_hello_inline_size]u8 = undefined,
     client_hello_heap: ?[]u8 = null,
     client_hello_len: usize = 0,
+    /// Complete record payload bytes so far. Zero on the ordinary single-record path.
+    client_hello_fragment_bytes: usize = 0,
 
     validation_secret: [16]u8 = @splat(0),
     validation_digest: [32]u8 = @splat(0),
@@ -405,11 +408,31 @@ pub const ConnectionSlot = struct {
             std.crypto.secureZero(u8, self.client_hello_inline[0..self.client_hello_len]);
         }
         self.client_hello_len = 0;
+        self.client_hello_fragment_bytes = 0;
     }
 
     pub fn clientHelloBuf(self: *ConnectionSlot) []u8 {
         if (self.client_hello_heap) |buf| return buf;
         return self.client_hello_inline[0..self.client_hello_len];
+    }
+
+    pub fn extendClientHello(self: *ConnectionSlot, allocator: std.mem.Allocator, extra: usize, max_capacity: usize) ![]u8 {
+        const offset = self.client_hello_len;
+        const needed = offset + extra;
+        std.debug.assert(needed <= max_capacity);
+        const capacity = if (self.client_hello_heap) |heap| heap.len else self.client_hello_inline.len;
+        if (needed > capacity) {
+            const replacement = try allocator.alloc(u8, @min(max_capacity, @max(needed, capacity * 2)));
+            @memcpy(replacement[0..offset], self.clientHelloBuf()[0..offset]);
+            if (self.client_hello_heap) |heap| {
+                secureFree(allocator, heap);
+            } else {
+                std.crypto.secureZero(u8, self.client_hello_inline[0..offset]);
+            }
+            self.client_hello_heap = replacement;
+        }
+        self.client_hello_len = needed;
+        return self.clientHelloBuf()[offset..needed];
     }
 
     pub fn releaseHandshakeOnly(self: *ConnectionSlot, allocator: std.mem.Allocator) void {

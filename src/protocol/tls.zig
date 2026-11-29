@@ -835,21 +835,44 @@ pub const SniInspection = union(enum) {
     malformed,
 };
 
+pub const handshake_header_len: usize = 4;
+
+pub fn clientHelloMessageLength(bytes: []const u8) ?usize {
+    if (bytes.len < handshake_header_len or bytes[0] != 0x01) return null;
+    return handshake_header_len + @as(usize, std.mem.readInt(u24, bytes[1..4], .big));
+}
+
+/// Read a handshake prefix or message from complete, validated TLS records.
+/// `dest` must fit in their combined record payloads.
+pub fn copyHandshakePayload(records: []const u8, dest: []u8) void {
+    var remaining = records;
+    var copied: usize = 0;
+    while (copied < dest.len) {
+        const record_len: usize = std.mem.readInt(u16, remaining[3..5], .big);
+        const count = @min(record_len, dest.len - copied);
+        @memcpy(dest[copied..][0..count], remaining[5..][0..count]);
+        copied += count;
+        remaining = remaining[5 + record_len ..];
+    }
+}
+
 /// Inspect SNI for listener routing without applying FakeTLS-specific policy to
 /// unrelated extensions. Authentication still uses parseClientHello(), whose
 /// cipher and key-share checks intentionally remain strict.
 pub fn inspectSni(handshake: []const u8) SniInspection {
-    if (handshake.len < 5 + 4 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2) return .malformed;
-    if (handshake[0] != constants.tls_record_handshake) return .malformed;
-    if (handshake[1] != 0x03 or (handshake[2] != 0x01 and handshake[2] != 0x03)) return .malformed;
+    if (handshake.len < 5 or !isTlsHandshake(handshake)) return .malformed;
 
     const record_len: usize = std.mem.readInt(u16, handshake[3..5], .big);
     if (record_len != handshake.len - 5) return .malformed;
-    if (handshake[5] != 0x01) return .malformed;
-    const hello_len: usize = std.mem.readInt(u24, handshake[6..9], .big);
-    if (hello_len != record_len - 4) return .malformed;
+    return inspectClientHelloMessage(handshake[5..]);
+}
 
-    var pos: usize = 9;
+/// Inspect a complete handshake message after stripping TLS record headers.
+pub fn inspectClientHelloMessage(handshake: []const u8) SniInspection {
+    const hello_len = clientHelloMessageLength(handshake) orelse return .malformed;
+    if (hello_len != handshake.len) return .malformed;
+
+    var pos: usize = handshake_header_len;
     if (2 + 32 > handshake.len - pos) return .malformed;
     pos += 2 + 32;
 
