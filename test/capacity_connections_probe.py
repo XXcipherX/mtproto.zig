@@ -41,6 +41,7 @@ class Profile:
     levels: list[int]
     secret_hex: Optional[str] = None
     prep: Optional[str] = None
+    additional_ports: tuple[int, ...] = ()
 
 
 def build_profiles(bench_dir: Path) -> list[Profile]:
@@ -81,6 +82,7 @@ def build_profiles(bench_dir: Path) -> list[Profile]:
             ],
             secret_hex=secret,
             prep="set_low_pid",
+            additional_ports=(18888,),
             levels=[200, 500, 1000, 2000, 4000, 8000, 12000],
         ),
         Profile(
@@ -101,6 +103,7 @@ def build_profiles(bench_dir: Path) -> list[Profile]:
                 str(work_dir / "proxy-multi.conf"),
             ],
             secret_hex=secret,
+            additional_ports=(18890,),
             levels=[200, 500, 1000, 2000, 4000, 8000, 12000],
         ),
         Profile(
@@ -190,31 +193,25 @@ def tree_rss_kb(pid: int) -> int:
     return sum(rss_kb_for_pid(p) for p in descendants(pid))
 
 
-def listener_pid(port: int) -> Optional[int]:
-    ids = listener_pids(port)
-    if not ids:
-        return None
-    return ids[0]
+def port_listeners(port: int, *, include_processes: bool = False) -> str:
+    flags = "-Hltnp" if include_processes else "-Hltn"
+    return subprocess.check_output(
+        ["ss", flags, "sport", "=", f":{port}"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=2.0,
+    ).strip()
 
 
-def listener_pids(port: int) -> list[int]:
-    try:
-        out = subprocess.check_output(
-            ["ss", "-ltnp"], text=True, stderr=subprocess.DEVNULL
-        )
-    except (subprocess.SubprocessError, FileNotFoundError):
-        return []
-
-    ids: list[int] = []
-    needle = f":{port} "
-    for line in out.splitlines():
-        if needle not in line:
+def profile_listener_pid(port: int, process_group: int) -> Optional[int]:
+    listeners = port_listeners(port, include_processes=True)
+    for pid in sorted({int(value) for value in re.findall(r"pid=(\d+)", listeners)}):
+        try:
+            if os.getpgid(pid) == process_group:
+                return pid
+        except ProcessLookupError:
             continue
-        ids.extend(int(m.group(1)) for m in re.finditer(r"pid=(\d+)", line))
-
-    if not ids:
-        return []
-    return sorted(set(ids))
+    return None
 
 
 def established_count(port: int) -> int:
@@ -249,124 +246,39 @@ def established_count(port: int) -> int:
     return count_in("/proc/net/tcp") + count_in("/proc/net/tcp6")
 
 
-def kill_tree(root_pid: Optional[int]) -> None:
-    if not root_pid:
-        return
-    for pid in sorted(descendants(root_pid), reverse=True):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    time.sleep(0.25)
-    for pid in sorted(descendants(root_pid), reverse=True):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+def profile_exit_code(process: subprocess.Popen[object]) -> Optional[int]:
+    # Observe exit without reaping. The leader's PID must stay reserved until
+    # cleanup has finished signaling its isolated process group.
+    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if status is None or status.si_pid == 0:
+        return None
+    if status.si_code == os.CLD_EXITED:
+        return status.si_status
+    return -status.si_status
 
 
-def cleanup_port(port: int) -> None:
-    for _ in range(3):
-        pids = listener_pids(port)
-        if not pids:
-            break
-        for pid in pids:
-            kill_tree(pid)
-        time.sleep(0.15)
-
-
-def read_cmdline_args(pid: int) -> list[str]:
+def stop_profile_group(process: subprocess.Popen[object]) -> None:
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except OSError:
-        return []
-    if not raw:
-        return []
-    parts = [p for p in raw.split(b"\x00") if p]
-    out: list[str] = []
-    for part in parts:
-        try:
-            out.append(part.decode("utf-8", errors="replace"))
-        except Exception:
-            out.append("")
-    return out
-
-
-def command_matches_profile(pid_args: list[str], profile_cmd: list[str]) -> bool:
-    if not pid_args or not profile_cmd:
-        return False
-
-    target0 = profile_cmd[0]
-    if target0.startswith("/"):
-        return target0 in pid_args
-
-    target0_base = os.path.basename(target0)
-    pid0_base = os.path.basename(pid_args[0])
-    if target0_base.startswith("python"):
-        script_markers = [x for x in profile_cmd[1:] if x.endswith(".py")]
-        if not script_markers:
-            return False
-        return pid0_base.startswith("python") and all(
-            m in pid_args for m in script_markers
-        )
-
-    return pid0_base == target0_base
-
-
-def kill_profile_processes(
-    profile: Profile, exclude: Optional[set[int]] = None
-) -> None:
-    excluded = exclude or set()
-    matched: list[int] = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid in excluded or pid == os.getpid():
-            continue
-        pid_args = read_cmdline_args(pid)
-        if command_matches_profile(pid_args, profile.command):
-            matched.append(pid)
-
-    for pid in matched:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    if matched:
-        time.sleep(0.2)
-    for pid in matched:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-
-def wait_for_listen(port: int, timeout_sec: float) -> bool:
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.05)
-        try:
-            if s.connect_ex(("127.0.0.1", port)) == 0:
-                return True
-        finally:
-            s.close()
-        time.sleep(0.02)
-    return False
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    else:
+        time.sleep(0.25)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=5)
 
 
 def wait_for_profile_listen(
     process: subprocess.Popen[object], port: int, timeout_sec: float
 ) -> tuple[bool, str]:
-    deadline = time.time() + timeout_sec
-    while time.time() < deadline:
-        listen_pid = listener_pid(port)
-        if listen_pid is not None:
-            if listen_pid in descendants(process.pid):
-                return True, "ok"
-
-        if process.poll() is not None:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if profile_listener_pid(port, process.pid) is not None:
+            return True, "ok"
+        if profile_exit_code(process) is not None:
             return False, "exited"
 
         time.sleep(0.02)
@@ -750,9 +662,19 @@ def maybe_apply_sysctl(args: argparse.Namespace) -> None:
 def run_profile(
     profile: Profile, args: argparse.Namespace, results_dir: Path
 ) -> dict[str, object]:
-    cleanup_port(profile.port)
-    kill_profile_processes(profile)
-    cleanup_port(profile.port)
+    for port in (profile.port, *profile.additional_ports):
+        try:
+            listeners = port_listeners(port)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "name": profile.name,
+                "ok": False,
+                "error": "listener_check_failed",
+                "port": port,
+                "details": str(exc),
+            }
+        if listeners:
+            return {"name": profile.name, "ok": False, "error": "port_in_use", "port": port}
 
     if profile.prep == "set_low_pid":
         try:
@@ -789,8 +711,21 @@ def run_profile(
     log_path = results_dir / f"capacity_{safe}.log"
 
     with log_path.open("w") as log_file:
-        process = subprocess.Popen(profile.command, stdout=log_file, stderr=log_file)
+        process = subprocess.Popen(
+            profile.command, stdout=log_file, stderr=log_file, start_new_session=True
+        )
+        try:
+            return measure_profile(profile, args, log_path, process)
+        finally:
+            stop_profile_group(process)
 
+
+def measure_profile(
+    profile: Profile,
+    args: argparse.Namespace,
+    log_path: Path,
+    process: subprocess.Popen[object],
+) -> dict[str, object]:
     startup_wait_total = args.startup_timeout_sec
     started, startup_state = wait_for_profile_listen(
         process, profile.port, args.startup_timeout_sec
@@ -802,18 +737,14 @@ def run_profile(
         )
 
     if not started:
-        rc = process.poll()
+        rc = profile_exit_code(process)
         err = "startup_exited" if startup_state == "exited" else "startup_timeout"
-        if rc is None:
-            kill_tree(process.pid)
-            rc = -999
-        kill_profile_processes(profile, exclude={process.pid})
         tail = read_log_tail(log_path)
         return {
             "name": profile.name,
             "ok": False,
             "error": err,
-            "rc": rc,
+            "rc": -999 if rc is None else rc,
             "startup_wait_sec": startup_wait_total,
             "log_tail": tail,
             "log": str(log_path),
@@ -821,7 +752,7 @@ def run_profile(
         }
 
     time.sleep(1.0)
-    root_pid = listener_pid(profile.port) or process.pid
+    root_pid = profile_listener_pid(profile.port, process.pid) or process.pid
     base_rss = tree_rss_kb(root_pid)
 
     levels = profile.levels
@@ -834,9 +765,6 @@ def run_profile(
     secret_bytes = bytes.fromhex(profile.secret_hex) if profile.secret_hex else None
 
     if args.traffic_mode in ("tls-auth", "tls-auth-full") and not secret_bytes:
-        kill_tree(root_pid)
-        kill_tree(process.pid)
-        cleanup_port(profile.port)
         return {
             "name": profile.name,
             "ok": False,
@@ -886,11 +814,6 @@ def run_profile(
 
         close_connections(connections)
         time.sleep(args.settle_seconds)
-
-    kill_tree(root_pid)
-    kill_tree(process.pid)
-    kill_profile_processes(profile, exclude={process.pid, root_pid})
-    cleanup_port(profile.port)
 
     return {
         "name": profile.name,

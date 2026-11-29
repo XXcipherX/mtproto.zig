@@ -498,6 +498,7 @@ This is a capacity/memory harness, not an end-user Telegram UX benchmark.
 - Linux host with `/proc` and `ss` (`iproute2`).
 - Python 3.10+.
 - For `capacity_connections_probe.py`, a benchmark workspace under `/root/benchmarks` by default, including the expected `bin/`, `configs/`, and `work/` assets. These binaries/configs are not shipped in this repository.
+- Capacity profiles require free listener ports and must keep their processes in the isolated session in which the harness launches them. An occupied profile port is reported as `port_in_use`. Cleanup signals only the session's original process group.
 - `daemon_smoke.py` only needs a locally built `zig-out/bin/mtproto-proxy`; it creates a temporary config itself and does not use the benchmark workspace.
 
 ## Quick Start

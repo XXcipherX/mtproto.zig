@@ -45,6 +45,34 @@ class ProbeHelperTests(unittest.TestCase):
         first = capacity.build_realistic_client_hello("example.com")
         self.assertIs(first, capacity.build_realistic_client_hello("example.com"))
 
+    def test_capacity_refuses_occupied_auxiliary_port_before_launch(self):
+        profile = capacity.Profile(
+            "fixture", 16543, ["fixture"], [], additional_ports=(18888,)
+        )
+        with patch.object(capacity, "port_listeners", side_effect=["", "LISTEN"]) as sockets:
+            with patch.object(capacity.subprocess, "Popen") as spawn:
+                result = capacity.run_profile(profile, MagicMock(), MagicMock())
+        self.assertEqual(result["error"], "port_in_use")
+        self.assertEqual(result["port"], 18888)
+        self.assertEqual(sockets.call_args_list, [call(16543), call(18888)])
+        spawn.assert_not_called()
+
+    def test_capacity_reaps_its_session_leader_after_group_signals(self):
+        actions = MagicMock()
+        leader = MagicMock(pid=12345, wait=actions.wait)
+        with patch.object(capacity.os, "killpg", actions.killpg):
+            with patch.object(capacity.time, "sleep", actions.sleep):
+                capacity.stop_profile_group(leader)
+        self.assertEqual(
+            actions.mock_calls,
+            [
+                call.killpg(leader.pid, capacity.signal.SIGTERM),
+                call.sleep(0.25),
+                call.killpg(leader.pid, capacity.signal.SIGKILL),
+                call.wait(timeout=5),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

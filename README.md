@@ -330,7 +330,7 @@ contention in the measurement counters.
 | `make fuzz [FUZZ_ITERATIONS=100K]` | Run bounded safe security fuzzing (64-bit Linux) |
 | `make bench` | Run the default fast encapsulation microbenchmark; handshake modes are available through `zig build ... bench -- ...` |
 | `make soak` | Run fast multithreaded soak stress test (30s default) |
-| `make capacity-probe-idle` | Run the idle-socket capacity profile; requires the external `/root/benchmarks` workspace described in `test/README.md` |
+| `make capacity-probe-idle` | Run the idle-socket capacity profile with free test ports and the external `/root/benchmarks` workspace described in `test/README.md` |
 | `make capacity-probe-active` | Run the TLS-auth capacity profile; requires the same external benchmark workspace |
 | `make stability-check PID=<pid> [HOST=127.0.0.1 PORT=443]` | Run churn + idle-pool stability harness against an existing proxy process |
 | `make stability-check-load [HOST=127.0.0.1 PORT=443]` | Run load-only stability smoke without `/proc` assertions |

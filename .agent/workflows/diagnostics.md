@@ -201,6 +201,10 @@ ssh root@<SERVER_IP> 'ip netns exec tg_proxy_ns nc -zw3 149.154.167.50 443 && ec
 
 These Python harnesses are repo-local tools. `deploy/install.sh` and `make deploy` do **not** copy `test/` into `/opt/mtproto-proxy`, so run them from a separate checkout (or benchmark workspace), not from the install directory. Replace `/root/mtproto.zig` below with your actual checkout path.
 
+The capacity probe reports occupied test ports and leaves their listeners running.
+Start each benchmark profile in the foreground so its cleanup stays within the
+probe-owned process group.
+
 ```bash
 # Startup banner with RAM/capacity estimate
 ssh root@<SERVER_IP> 'journalctl -u mtproto-proxy -n 80 --no-pager'
