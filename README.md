@@ -1400,8 +1400,11 @@ Built-in Split-TLS is opt-in: set `[censorship].desync = true` to split fake `Se
 
 The runtime log filter also skips diagnostic-only client-IP/address formatting and close-lifetime clock reads when their level is disabled. Enabled messages retain the same details; `log_level` takes effect on restart for both ordinary proxy and WEB relay processes.
 On Linux, both daemons send log records to a bounded nonblocking pipe drained
-by a dedicated stderr writer. A stalled log sink can cause records to be
-dropped when the pipe fills. Shutdown waits up to 100 ms for the remaining logs.
+by a dedicated stderr writer. The proxy's writer emits the full startup banner
+and configuration warnings before draining runtime records, keeping them in
+order on stderr. CLI commands such as `--print-links` still use stdout for their
+output. A stalled log sink can cause runtime records to be dropped when the pipe
+fills. Shutdown waits up to 100 ms for the remaining logs.
 
 Before rejecting an allocation at a worker's dynamic-buffer limit, the ordinary
 proxy releases enough free cached queue pages for one retry. Active output and

@@ -34,6 +34,7 @@ pub const std_options = std.Options{
 // keeps the level, scope, and message columns aligned without padding after
 // the scope.
 const log_level_field_width: usize = "warning".len;
+threadlocal var startup_log_accumulator: ?*std.Io.Writer = null;
 
 fn formatLogPrefix(
     comptime message_level: std.log.Level,
@@ -64,7 +65,19 @@ fn daemonLog(
     var buf: [runtime_io.log_record_capacity]u8 = undefined;
     const prefix = formatLogPrefix(message_level, scope, &buf);
     const body = std.mem.print(buf[prefix.len..], format ++ "\n", args) catch return;
-    runtime_io.writeLogRecord(buf[0 .. prefix.len + body.len]);
+    const record = buf[0 .. prefix.len + body.len];
+    if (startup_log_accumulator) |writer| {
+        writer.writeAll(record) catch {};
+        return;
+    }
+    runtime_io.writeLogRecord(record);
+}
+
+/// Preserve diagnostics when startup fails before the banner can be rendered.
+fn flushStartupLogs() void {
+    const writer = startup_log_accumulator orelse return;
+    startup_log_accumulator = null;
+    runtime_io.writeStderr(writer.buffered());
 }
 
 const log = std.log.scoped(.mtproto);
@@ -397,16 +410,14 @@ fn printConnectionLinks(cfg: config.Config) void {
     runtime_io.writeStdout(output.written());
 }
 
-/// Print a stylish startup banner with config summary.
-fn printBanner(
+fn renderBanner(
+    output: *std.Io.Writer,
     cfg: config.Config,
     capacity_estimate: ?CapacityEstimate,
     managed_buffer_limit_bytes: u64,
     show_secrets: bool,
 ) void {
-    var output = std.Io.Writer.Allocating.init(std.heap.page_allocator);
-    defer output.deinit();
-    stdout_accumulator = &output.writer;
+    stdout_accumulator = output;
     defer stdout_accumulator = null;
 
     const R = "\x1b[0m";
@@ -527,9 +538,6 @@ fn printBanner(
     // Footer
     writeRaw("\n  " ++ D ++ "──────────────────────────────────────────────────" ++ R ++ "\n");
     writeRaw("  " ++ B ++ cyan ++ "⏳ Waiting for connections..." ++ R ++ "\n\n");
-
-    stdout_accumulator = null;
-    runtime_io.writeStdout(output.written());
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -590,8 +598,16 @@ pub fn main(init: std.process.Init) !void {
         return error.InvalidArguments;
     }
 
+    var startup_logs: std.Io.Writer.Allocating = .init(allocator);
+    defer startup_logs.deinit();
+    if (!check_config and !web_relay_mode and !web_probe_material_mode and !print_links) {
+        startup_log_accumulator = &startup_logs.writer;
+    }
+    defer flushStartupLogs();
+
     // Parse config
     var cfg = config.Config.loadFromFile(allocator, io, config_path) catch |err| {
+        flushStartupLogs();
         writeStderr("\x1b[1m\x1b[31m  ✗ Failed to load config '{s}': {}\x1b[0m\n", .{ config_path, err });
         writeUsage();
         return err;
@@ -608,6 +624,7 @@ pub fn main(init: std.process.Init) !void {
     runtime_io.log_level = cfg.log_level;
 
     cfg.validate() catch |err| {
+        flushStartupLogs();
         writeStderr(
             "\x1b[1m\x1b[31m  ✗ Invalid config '{s}': {s} ({s})\x1b[0m\n",
             .{ config_path, config.Config.validationErrorMessage(err), @errorName(err) },
@@ -622,7 +639,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (web_relay_mode) {
         if (show_secrets or print_links) return error.InvalidArguments;
-        try runtime_io.startDaemonLogging();
+        try runtime_io.startDaemonLogging(null);
         defer runtime_io.stopDaemonLogging();
         cfg.emitWarnings();
         return runWebRelay(allocator, io, &cfg);
@@ -665,19 +682,21 @@ pub fn main(init: std.process.Init) !void {
     const managed_buffer_limit_bytes =
         managedBufferLimitForConnections(capacity_estimate, cfg.max_connections);
 
-    // Print the startup banner without blocking on external discovery.
-    printBanner(
-        cfg,
-        capacity_estimate,
-        managed_buffer_limit_bytes,
-        show_secrets,
-    );
-
-    try runtime_io.startDaemonLogging();
-    defer runtime_io.stopDaemonLogging();
-
-    // Emit config warnings (e.g. buffer too small, memory concerns)
     cfg.emitWarnings();
+    const startup_output = blk: {
+        var output: std.Io.Writer.Allocating = .init(allocator);
+        defer output.deinit();
+        errdefer std.crypto.secureZero(u8, output.written());
+        renderBanner(&output.writer, cfg, capacity_estimate, managed_buffer_limit_bytes, show_secrets);
+        try output.writer.writeAll(startup_logs.written());
+        break :blk try output.toOwnedSlice();
+    };
+    startup_log_accumulator = null;
+    var captured = startup_logs.toArrayList();
+    captured.deinit(allocator);
+
+    try runtime_io.startDaemonLogging(startup_output);
+    defer runtime_io.stopDaemonLogging();
 
     // Create shared state (DI — no globals)
     var state = try proxy.ProxyState.initWithManagedBufferLimit(

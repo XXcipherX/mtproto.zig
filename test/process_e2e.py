@@ -162,8 +162,12 @@ def write_config(path: Path, port: int, workers: int) -> None:
             [censorship]
             tls_domain = "{TLS_DOMAIN}"
             mask = false
-            desync = false
+            desync = "invalid" # Warn during parsing and keep the default false.
             fast_mode = false
+
+            [web]
+            enabled = false
+            only = true
 
             [access.users]
             e2e = "{SECRET_HEX}"
@@ -250,8 +254,8 @@ def main() -> int:
                     f"--e2e-dc-port={fake_dc.port}",
                 ],
                 cwd=ROOT,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
+                stdout=subprocess.DEVNULL,
+                stderr=log_file,
                 text=True,
                 env=os.environ.copy(),
             )
@@ -300,6 +304,16 @@ def main() -> int:
             proc.wait(timeout=5)
             if proc.returncode != 0:
                 raise AssertionError(f"proxy did not complete graceful shutdown: {proc.returncode}")
+            output = log_path.read_text(encoding="utf-8", errors="replace")
+            markers = (
+                "Waiting for connections...",
+                "invalid config value for desync",
+                "[web].only is ignored because [web].enabled=false",
+                "MTProto workers:",
+            )
+            positions = [output.find(marker) for marker in markers]
+            if -1 in positions or positions != sorted(positions):
+                raise AssertionError("startup banner, config warnings, and worker logs are out of order on stderr")
         except BaseException as error:  # noqa: BLE001 - preserve complete process diagnostics.
             stop_process(proc)
             output = log_path.read_text(encoding="utf-8", errors="replace")

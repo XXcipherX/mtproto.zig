@@ -11,8 +11,13 @@ pub const log_record_capacity = 4096; // Linux PIPE_BUF
 var log_pipe_write_fd: linux.fd_t = -1;
 var log_drained = std.atomic.Value(u32).init(0);
 
-pub fn startDaemonLogging() !void {
-    if (builtin.target.os.tag != .linux) return;
+/// Takes ownership of the page-allocated startup output, including on error.
+pub fn startDaemonLogging(startup_output: ?[]u8) !void {
+    if (builtin.target.os.tag != .linux) {
+        writeStartupOutput(startup_output);
+        return;
+    }
+    errdefer writeStartupOutput(startup_output);
     var pipe: [2]linux.fd_t = undefined;
     const err = linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true }));
     if (err != .SUCCESS) return std.posix.unexpectedErrno(err);
@@ -25,7 +30,7 @@ pub fn startDaemonLogging() !void {
     if (set_err != .SUCCESS) return std.posix.unexpectedErrno(set_err);
 
     log_drained.store(0, .monotonic);
-    const writer = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, drainLogPipe, .{pipe[0]});
+    const writer = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, drainLogPipe, .{ pipe[0], startup_output });
     writer.detach();
     log_pipe_write_fd = pipe[1];
 }
@@ -49,12 +54,21 @@ pub fn writeLogRecord(bytes: []const u8) void {
     writeStderr(bytes);
 }
 
-fn drainLogPipe(fd: linux.fd_t) void {
+fn writeStartupOutput(startup_output: ?[]u8) void {
+    const bytes = startup_output orelse return;
+    defer std.heap.page_allocator.free(bytes);
+    defer std.crypto.secureZero(u8, bytes);
+    writeStderr(bytes);
+}
+
+fn drainLogPipe(fd: linux.fd_t, startup_output: ?[]u8) void {
     defer {
         _ = linux.close(fd);
         log_drained.store(1, .release);
         _ = linux.futex_3arg(&log_drained.raw, .{ .cmd = .WAKE, .private = true }, 1);
     }
+    // Keep the banner and startup diagnostics ahead of every queued record.
+    writeStartupOutput(startup_output);
     var buf: [log_record_capacity]u8 = undefined;
     while (true) {
         const rc = linux.read(fd, &buf, buf.len);
