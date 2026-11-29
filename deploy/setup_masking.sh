@@ -42,6 +42,8 @@ MASK_ALLOW_SELF_SIGNED="${MASK_ALLOW_SELF_SIGNED:-0}"
 CHECK_PQ_DOMAIN="${CHECK_PQ_DOMAIN:-true}"
 ACME_ROOT="${MASK_ACME_ROOT:-${MASK_SITE_ROOT:-/var/www/certbot}}"
 CADDY_SERVICE="mtproto-mask-caddy.service"
+CADDY_UNIT="/etc/systemd/system/${CADDY_SERVICE}"
+MASK_RENEWAL_HOOK="/etc/letsencrypt/renewal-hooks/deploy/mtproto-mask-caddy-reload.sh"
 COMPOSE_FILE="${COMPOSE_FILE:-${INSTALL_DIR}/compose.yml}"
 ENV_FILE="${ENV_FILE:-${INSTALL_DIR}/.env}"
 CADDY_LOCK_FILE="/run/mtproto-mask-caddy.lock"
@@ -416,7 +418,8 @@ write_caddy_config() {
     mkdir -p "$(dirname "$CADDYFILE")" "$CADDY_WEB_DIR"
     touch "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
     chmod 0644 "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
-    cat > "$CADDYFILE" << CADDYEOF
+    MASK_CADDY_TEMP="$(mktemp "${CADDYFILE}.XXXXXX")"
+    cat > "$MASK_CADDY_TEMP" << CADDYEOF
 # mtproto-proxy Caddy backend.
 # Public :443 is owned by mtproto-proxy. Optional WEB routes are imported below.
 {
@@ -424,14 +427,14 @@ write_caddy_config() {
 CADDYEOF
 
     if [[ "$cert_ready" == "1" ]]; then
-        cat >> "$CADDYFILE" << CADDYEOF
+        cat >> "$MASK_CADDY_TEMP" << CADDYEOF
 	servers 127.0.0.1:${MASK_PORT} {
 		protocols h1 h2
 	}
 CADDYEOF
 
         if [[ -n "$TUNNEL_HOST_IP" ]]; then
-            cat >> "$CADDYFILE" << CADDYEOF
+            cat >> "$MASK_CADDY_TEMP" << CADDYEOF
 	servers ${TUNNEL_HOST_IP}:${MASK_PORT} {
 		protocols h1 h2
 	}
@@ -439,7 +442,7 @@ CADDYEOF
         fi
     fi
 
-    cat >> "$CADDYFILE" << CADDYEOF
+    cat >> "$MASK_CADDY_TEMP" << CADDYEOF
 	import /etc/caddy/web/global.caddy
 }
 
@@ -453,7 +456,7 @@ http://:80 {
 CADDYEOF
 
     if [[ "$cert_ready" == "1" ]]; then
-        cat >> "$CADDYFILE" << CADDYEOF
+        cat >> "$MASK_CADDY_TEMP" << CADDYEOF
 
 https://${TLS_DOMAIN}:${MASK_PORT} {
 ${bind_line}
@@ -465,13 +468,15 @@ ${bind_line}
 CADDYEOF
     fi
 
-    cat >> "$CADDYFILE" <<'CADDYEOF'
+    cat >> "$MASK_CADDY_TEMP" <<'CADDYEOF'
 
 import /etc/caddy/web/site.caddy
 CADDYEOF
 
-    chown root:root "$CADDYFILE"
-    chmod 0644 "$CADDYFILE"
+    chown root:root "$MASK_CADDY_TEMP"
+    chmod 0644 "$MASK_CADDY_TEMP"
+    mv -fT -- "$MASK_CADDY_TEMP" "$CADDYFILE"
+    MASK_CADDY_TEMP=""
 }
 
 write_caddy_service() {
@@ -482,7 +487,8 @@ write_caddy_service() {
     mkdir -p /var/lib/caddy /var/log/caddy /etc/caddy
     chown -R caddy:caddy /var/lib/caddy /var/log/caddy 2>/dev/null || true
 
-    cat > "/etc/systemd/system/${CADDY_SERVICE}" << EOF
+    MASK_CADDY_TOUCHED=true
+    cat > "$CADDY_UNIT" << EOF
 [Unit]
 Description=MTProto Caddy masking backend
 After=network-online.target
@@ -517,7 +523,10 @@ EOF
 
 reload_or_restart_caddy() {
     if [[ "$CADDY_RUNTIME" == "docker" ]]; then
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --force-recreate mtproto-mask-caddy >/dev/null
+        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" run --rm --no-deps \
+            mtproto-mask-caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null || return 1
+        MASK_CADDY_TOUCHED=true
+        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --force-recreate mtproto-mask-caddy >/dev/null || return 1
         sleep 1
         if docker inspect -f '{{.State.Running}}' mtproto-mask-caddy 2>/dev/null | grep -qx true; then
             return 0
@@ -526,7 +535,8 @@ reload_or_restart_caddy() {
         return 1
     fi
 
-    caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null
+    caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null || return 1
+    MASK_CADDY_TOUCHED=true
     if systemctl is-active --quiet "$CADDY_SERVICE"; then
         systemctl reload "$CADDY_SERVICE" >/dev/null 2>&1 || systemctl restart "$CADDY_SERVICE"
     else
@@ -549,7 +559,7 @@ install_certificate_files() {
 write_renewal_hook() {
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
     if [[ "$CADDY_RUNTIME" == "docker" ]]; then
-        cat > /etc/letsencrypt/renewal-hooks/deploy/mtproto-mask-caddy-reload.sh << HOOKEOF
+        cat > "$MASK_RENEWAL_HOOK" << HOOKEOF
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -572,7 +582,7 @@ if [[ -f "\$LE_CERT" && -f "\$LE_KEY" ]]; then
 fi
 HOOKEOF
     else
-        cat > /etc/letsencrypt/renewal-hooks/deploy/mtproto-mask-caddy-reload.sh << HOOKEOF
+        cat > "$MASK_RENEWAL_HOOK" << HOOKEOF
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -595,30 +605,117 @@ if [[ -f "\$LE_CERT" && -f "\$LE_KEY" ]]; then
 fi
 HOOKEOF
     fi
-    chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/mtproto-mask-caddy-reload.sh
+    chmod 0755 "$MASK_RENEWAL_HOOK"
+}
+
+MASK_BACKUP=""
+MASK_CADDY_TEMP=""
+MASK_SNAPSHOT_READY=false
+MASK_COMMITTED=false
+MASK_CADDY_TOUCHED=false
+MASK_CADDY_WAS_ACTIVE=false
+MASK_CADDY_WAS_ENABLED=false
+MASK_FILES=("$CADDYFILE" "$CONFIG_FILE" "${CERT_DIR}/cert.pem" "${CERT_DIR}/key.pem" "$MASK_RENEWAL_HOOK"
+    "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy")
+
+snapshot_masking() {
+    local i path
+    if [[ "$CADDY_RUNTIME" == "host" ]]; then
+        MASK_FILES+=("$CADDY_UNIT")
+        if systemctl is-active --quiet "$CADDY_SERVICE"; then MASK_CADDY_WAS_ACTIVE=true; fi
+        if systemctl is-enabled --quiet "$CADDY_SERVICE"; then MASK_CADDY_WAS_ENABLED=true; fi
+    elif docker inspect -f '{{.State.Running}}' mtproto-mask-caddy 2>/dev/null | grep -qx true; then
+        MASK_CADDY_WAS_ACTIVE=true
+    fi
+    MASK_BACKUP="$(mktemp -d)"
+    for i in "${!MASK_FILES[@]}"; do
+        path="${MASK_FILES[$i]}"
+        printf '%s\t%s\n' "$i" "$path" >> "${MASK_BACKUP}/paths"
+        if [[ -e "$path" || -L "$path" ]]; then cp -a -- "$path" "${MASK_BACKUP}/${i}"; fi
+    done
+    MASK_SNAPSHOT_READY=true
+}
+
+restore_masking() {
+    local i path saved failed=0
+    if $MASK_CADDY_TOUCHED && [[ "$CADDY_RUNTIME" == "host" && -e "$CADDY_UNIT" ]]; then
+        if ! $MASK_CADDY_WAS_ENABLED; then systemctl disable "$CADDY_SERVICE" >/dev/null 2>&1 || failed=1; fi
+        if ! $MASK_CADDY_WAS_ACTIVE; then systemctl stop "$CADDY_SERVICE" || failed=1; fi
+    fi
+    for i in "${!MASK_FILES[@]}"; do
+        path="${MASK_FILES[$i]}"
+        saved="${MASK_BACKUP}/${i}"
+        if [[ -e "$saved" || -L "$saved" ]]; then
+            cp -a --remove-destination -- "$saved" "$path" || failed=1
+        else
+            rm -f -- "$path" || failed=1
+        fi
+    done
+    if $MASK_CADDY_TOUCHED; then
+        if [[ "$CADDY_RUNTIME" == "docker" ]]; then
+            if $MASK_CADDY_WAS_ACTIVE; then
+                docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --pull never --force-recreate mtproto-mask-caddy >/dev/null || failed=1
+            else
+                docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" stop mtproto-mask-caddy >/dev/null || failed=1
+            fi
+        else
+            systemctl daemon-reload || failed=1
+            if $MASK_CADDY_WAS_ACTIVE; then
+                systemctl restart "$CADDY_SERVICE" || failed=1
+            fi
+        fi
+    fi
+    return "$failed"
+}
+
+finish_masking() {
+    local status=$? keep_backup=false
+    if [[ -n "$MASK_CADDY_TEMP" ]]; then rm -f -- "$MASK_CADDY_TEMP" || true; fi
+    if $MASK_SNAPSHOT_READY && ! $MASK_COMMITTED; then
+        if restore_masking; then
+            info "Restored the previous masking configuration after setup failed"
+        else
+            keep_backup=true
+            warn "Masking rollback was incomplete. Backup: ${MASK_BACKUP}"
+        fi
+    fi
+    if [[ -n "$MASK_BACKUP" ]] && ! $keep_backup; then rm -rf -- "$MASK_BACKUP"; fi
+    resume_mask_health_monitor
+    return "$status"
+}
+
+acme_webroot_ready() {
+    local probe value
+    probe="$(mktemp "${ACME_ROOT}/.well-known/acme-challenge/mtproto-XXXXXX")" || return 1
+    value="${probe##*/}"
+    if printf '%s' "$value" > "$probe" && chmod 0644 "$probe"; then
+        local response
+        response="$(curl -fsS --noproxy '*' --max-time 2 --resolve "${TLS_DOMAIN}:80:127.0.0.1" \
+            "http://${TLS_DOMAIN}/.well-known/acme-challenge/${value}" 2>/dev/null)" || response=""
+        rm -f -- "$probe"
+        [[ "$response" == "$value" ]]
+    else
+        rm -f -- "$probe"
+        return 1
+    fi
 }
 
 install_caddy
-trap resume_mask_health_monitor EXIT
+trap finish_masking EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 pause_mask_health_monitor
 acquire_caddy_operation_lock
 mkdir -p "$ACME_ROOT/.well-known/acme-challenge" "$CERT_DIR"
+snapshot_masking
 if [[ "$CADDY_RUNTIME" == "host" ]]; then
     chown -R caddy:caddy "$ACME_ROOT" "$CERT_DIR" 2>/dev/null || true
 fi
 ok "Prepared masking/ACME roots"
-
-remove_legacy_caddy_container
-disable_legacy_host_caddy_service
-
-info "Preparing Caddy HTTP-01 ACME challenge on :80 for ${TLS_DOMAIN}..."
-write_caddy_config 0
-write_caddy_service
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "active"; then
     ufw allow 80/tcp >/dev/null 2>&1 || true
     ok "Opened TCP/80 in ufw for Let's Encrypt HTTP-01"
 fi
-reload_or_restart_caddy || fail "Caddy HTTP config start failed. Check port 80 conflicts: ss -ltnp 'sport = :80'"
 
 LE_CERT="/etc/letsencrypt/live/${TLS_DOMAIN}/fullchain.pem"
 LE_KEY="/etc/letsencrypt/live/${TLS_DOMAIN}/privkey.pem"
@@ -628,6 +725,14 @@ if [[ -f "$LE_CERT" && -f "$LE_KEY" ]]; then
     ok "Reusing existing Let's Encrypt certificate for ${TLS_DOMAIN}"
     CERT_OK=true
 else
+    if ! acme_webroot_ready; then
+        info "Preparing Caddy HTTP-01 ACME challenge on :80 for ${TLS_DOMAIN}..."
+        remove_legacy_caddy_container
+        disable_legacy_host_caddy_service
+        write_caddy_config 0
+        write_caddy_service
+        reload_or_restart_caddy || fail "Caddy HTTP config start failed. Check port 80 conflicts: ss -ltnp 'sport = :80'"
+    fi
     info "Requesting Let's Encrypt certificate for ${TLS_DOMAIN} via HTTP-01..."
     CERTBOT_ARGS=(certonly --webroot -w "$ACME_ROOT" -d "$TLS_DOMAIN" --non-interactive --agree-tos --keep-until-expiring)
     if [[ -n "${LE_EMAIL:-}" ]]; then
@@ -646,7 +751,6 @@ fi
 
 if $CERT_OK; then
     install_certificate_files "$LE_CERT" "$LE_KEY"
-    write_renewal_hook
 elif [[ "$MASK_ALLOW_SELF_SIGNED" == "1" ]]; then
     warn "Using self-signed certificate because MASK_ALLOW_SELF_SIGNED=1"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
@@ -664,19 +768,29 @@ else
 fi
 
 info "Configuring local HTTPS masking backend on 127.0.0.1:${MASK_PORT}..."
+remove_legacy_caddy_container
+disable_legacy_host_caddy_service
 write_caddy_config 1
+write_caddy_service
 reload_or_restart_caddy || fail "Caddy full config start failed"
 ok "Caddy configured for ${TLS_DOMAIN}"
 if [[ -n "$TUNNEL_HOST_IP" ]]; then
     ok "Caddy also listens on ${TUNNEL_HOST_IP}:${MASK_PORT} for tunnel netns"
 fi
 
-if curl -sk --max-time 5 --resolve "${TLS_DOMAIN}:${MASK_PORT}:127.0.0.1" "https://${TLS_DOMAIN}:${MASK_PORT}/" >/dev/null 2>&1; then
+if mask_status="$(curl -sk --noproxy '*' --max-time 5 --resolve "${TLS_DOMAIN}:${MASK_PORT}:127.0.0.1" \
+    -o /dev/null -w '%{http_code}' "https://${TLS_DOMAIN}:${MASK_PORT}/")" && [[ "$mask_status" == "404" ]]; then
     ok "Masking backend responds with SNI ${TLS_DOMAIN} on 127.0.0.1:${MASK_PORT}"
     check_pq_fronting_backend "127.0.0.1" "$MASK_PORT" "$TLS_DOMAIN"
 else
-    warn "Masking backend probe failed. Check: curl -vk --resolve ${TLS_DOMAIN}:${MASK_PORT}:127.0.0.1 https://${TLS_DOMAIN}:${MASK_PORT}/"
+    fail "Masking backend probe failed. Check: curl -vk --resolve ${TLS_DOMAIN}:${MASK_PORT}:127.0.0.1 https://${TLS_DOMAIN}:${MASK_PORT}/"
 fi
+if $CERT_OK; then
+    write_renewal_hook
+else
+    rm -f -- "$MASK_RENEWAL_HOOK"
+fi
+MASK_COMMITTED=true
 
 if [[ -f "$CONFIG_FILE" ]]; then
     set_config_value "censorship" "tls_domain" "\"${TLS_DOMAIN}\""

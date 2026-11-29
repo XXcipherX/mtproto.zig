@@ -185,9 +185,12 @@ Changing an existing WEB domain requires `--force` or `WEB_FORCE_DOMAIN_CHANGE=t
 because installed links keep the old hostname; base-path changes use the separate
 guard above. WEB setup checks certificate expiry
 before reuse and gives Caddy read/traverse access to the HTTP-01 webroot. It validates
-the existing Caddy tree and backs up the WEB config/certificate pair and `config.toml`
-before replacement; failures before successful Caddy activation restore those files.
-This is not a rollback of subsequent container/service startup or ACME issuance.
+the existing Caddy tree and snapshots the WEB files, proxy config, Compose `.env`
+or systemd unit, and renewal hook. Rollback stays armed through service startup and
+required probes, including a second probe after activating a new WEB-only gate.
+Compose setup uses the installed images. ACME issuance remains separate. If any
+restoration step fails, setup reports the private backup directory and retains its
+`paths` manifest for recovery.
 
 WEB hostname backends refresh about once per minute; IP literals spawn no DNS
 thread. Changing user secrets or WEB configuration still requires restarting both
@@ -320,7 +323,8 @@ Self-domain masking notes:
 - Public `:80` must be reachable for Let's Encrypt HTTP-01 unless the operator provisions certificates manually.
 - `setup_masking.sh` requires Caddy 2.10+ for `x25519mlkem768`, uses public `:80` for ACME HTTP-01, and configures all non-ACME HTTP/HTTPS requests to return 404.
 - `setup_masking.sh` installs a Let's Encrypt renewal hook that reloads the host Caddy service or recreates the Compose Caddy service after certificate renewal.
-- `setup_web.sh` obtains a separate certificate for `[web].domain`, validates the combined Caddy configuration before replacement, and installs a renewal hook for the WEB certificate.
+- `setup_web.sh` obtains a separate certificate for `[web].domain`, validates the combined Caddy configuration before activation, and installs a renewal hook for the WEB certificate.
+- Masking setup keeps the existing HTTPS listener during ACME when its HTTP-01 webroot already works. It validates Caddy before reload and requires a local HTTPS 404 before committing. On failure, it restores the previous managed files and Caddy service state under the maintenance lock.
 - Masking setup, WEB setup, monitor installation, and both renewal hooks serialize Caddy mutations through `/run/mtproto-mask-caddy.lock`. The periodic health process takes the same lock without waiting and treats a busy lock as an intentional maintenance window, preventing concurrent Compose recreations while preserving installer-owned image/config updates.
 - The timer probes Caddy directly at the loopback or tunnel veth address. It recovers only Caddy and reports failure if that listener stays unreachable. Keep proxy supervision independent of this probe.
 - `setup_web.sh` preserves root v1 routing on pre-path updates and generates a

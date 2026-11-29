@@ -11,6 +11,8 @@ ENV_FILE="${ENV_FILE:-${INSTALL_DIR}/.env}"
 CADDY_LOCK_FILE="/run/mtproto-mask-caddy.lock"
 ACME_ROOT="${MASK_ACME_ROOT:-/var/www/certbot}"
 CADDYFILE="${CADDYFILE:-/etc/caddy/mtproto-mask.Caddyfile}"
+WEB_UNIT="/etc/systemd/system/mtproto-web-relay.service"
+WEB_RENEWAL_HOOK="/etc/letsencrypt/renewal-hooks/deploy/mtproto-web-caddy-reload.sh"
 WEB_PORT="${WEB_PORT:-8081}"
 WEB_TLS_PORT="${WEB_TLS_PORT:-8444}"
 WEB_DOMAIN="${WEB_DOMAIN:-}"
@@ -104,9 +106,6 @@ WEB_DOMAIN="${WEB_DOMAIN:-$POSITIONAL_DOMAIN}"
 
 [[ $EUID -eq 0 ]] || fail "Run as root"
 [[ -f "$CONFIG_FILE" ]] || fail "Config not found: ${CONFIG_FILE}"
-CONFIG_UID="$(stat -c '%u' "$CONFIG_FILE")"
-CONFIG_GID="$(stat -c '%g' "$CONFIG_FILE")"
-CONFIG_MODE="$(stat -c '%a' "$CONFIG_FILE")"
 
 is_docker_install() {
     [[ -f "$COMPOSE_FILE" ]] && grep -Eq '^[[:space:]]+mtproto-proxy:[[:space:]]*$' "$COMPOSE_FILE"
@@ -122,6 +121,9 @@ fi
 trap resume_mask_health_monitor EXIT
 pause_mask_health_monitor
 acquire_caddy_operation_lock
+CONFIG_UID="$(stat -c '%u' "$CONFIG_FILE")"
+CONFIG_GID="$(stat -c '%g' "$CONFIG_FILE")"
+CONFIG_MODE="$(stat -c '%a' "$CONFIG_FILE")"
 
 set_env_value() {
     local key="$1" value="$2" tmp
@@ -235,7 +237,7 @@ ensure_caddy_imports() {
 
 validate_caddy() {
     if is_docker_install; then
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" run --rm --no-deps \
+        web_compose run --rm --no-deps --pull never \
             mtproto-mask-caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
     else
         caddy validate --config "$CADDYFILE" --adapter caddyfile
@@ -244,11 +246,11 @@ validate_caddy() {
 
 reload_caddy() {
     validate_caddy || return 1
+    WEB_CADDY_TOUCHED=true
     if is_docker_install; then
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --force-recreate mtproto-mask-caddy
+        web_compose up -d --pull never --force-recreate mtproto-mask-caddy || return 1
         sleep 1
-        [[ "$(docker inspect -f '{{.State.Running}}' mtproto-mask-caddy 2>/dev/null || true)" == "true" ]] \
-            || fail "Caddy did not stay running after the WEB configuration reload"
+        docker_service_running mtproto-mask-caddy
     else
         if systemctl is-active --quiet mtproto-mask-caddy.service; then
             systemctl reload mtproto-mask-caddy.service || systemctl restart mtproto-mask-caddy.service
@@ -258,21 +260,153 @@ reload_caddy() {
     fi
 }
 
-mkdir -p "$CADDY_WEB_DIR/cert"
-touch "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
+web_compose() {
+    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+}
+
+docker_service_running() {
+    docker inspect -f '{{.State.Running}} {{.State.Restarting}}' "$1" 2>/dev/null | grep -Fxq 'true false'
+}
+
+WEB_BACKUP=""
+WEB_SNAPSHOT_READY=false
+WEB_COMMITTED=false
+WEB_CADDY_TOUCHED=false
+WEB_SERVICES_TOUCHED=false
+WEB_CADDY_WAS_ACTIVE=false
+WEB_PROXY_WAS_ACTIVE=false
+WEB_RELAY_WAS_ACTIVE=false
+WEB_RELAY_WAS_ENABLED=false
+WEB_FILES=("$CONFIG_FILE" "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
+    "$CADDY_WEB_DIR/cert/fullchain.pem" "$CADDY_WEB_DIR/cert/privkey.pem" "$WEB_RENEWAL_HOOK")
+
+snapshot_web() {
+    local i path
+    if is_docker_install; then
+        WEB_FILES+=("$ENV_FILE")
+        if docker_service_running mtproto-mask-caddy; then WEB_CADDY_WAS_ACTIVE=true; fi
+        if docker_service_running mtproto-proxy; then WEB_PROXY_WAS_ACTIVE=true; fi
+        if docker_service_running mtproto-web-relay; then WEB_RELAY_WAS_ACTIVE=true; fi
+    else
+        WEB_FILES+=("$WEB_UNIT")
+        if systemctl is-active --quiet mtproto-mask-caddy.service; then WEB_CADDY_WAS_ACTIVE=true; fi
+        if systemctl is-active --quiet mtproto-proxy; then WEB_PROXY_WAS_ACTIVE=true; fi
+        if systemctl is-active --quiet mtproto-web-relay.service; then WEB_RELAY_WAS_ACTIVE=true; fi
+        if systemctl is-enabled --quiet mtproto-web-relay.service; then WEB_RELAY_WAS_ENABLED=true; fi
+    fi
+    WEB_BACKUP="$(mktemp -d)"
+    for i in "${!WEB_FILES[@]}"; do
+        path="${WEB_FILES[$i]}"
+        printf '%s\t%s\n' "$i" "$path" >> "${WEB_BACKUP}/paths"
+        if [[ -e "$path" || -L "$path" ]]; then cp -a -- "$path" "${WEB_BACKUP}/${i}"; fi
+    done
+    WEB_SNAPSHOT_READY=true
+}
+
+restore_web() {
+    local i path saved service failed=0
+    if $WEB_SERVICES_TOUCHED; then
+        if is_docker_install; then
+            for service in mtproto-proxy mtproto-web-relay; do
+                if [[ "$service" == mtproto-proxy ]] && $WEB_PROXY_WAS_ACTIVE; then continue; fi
+                if [[ "$service" == mtproto-web-relay ]] && $WEB_RELAY_WAS_ACTIVE; then continue; fi
+                if docker inspect "$service" >/dev/null 2>&1; then web_compose stop "$service" || failed=1; fi
+            done
+        else
+            if ! $WEB_RELAY_WAS_ENABLED && [[ -e "$WEB_UNIT" ]]; then
+                systemctl disable mtproto-web-relay.service || failed=1
+            fi
+            if ! $WEB_RELAY_WAS_ACTIVE && [[ -e "$WEB_UNIT" ]]; then
+                systemctl stop mtproto-web-relay.service || failed=1
+            fi
+            if ! $WEB_PROXY_WAS_ACTIVE; then systemctl stop mtproto-proxy || failed=1; fi
+        fi
+    fi
+    for i in "${!WEB_FILES[@]}"; do
+        path="${WEB_FILES[$i]}"
+        saved="${WEB_BACKUP}/${i}"
+        if [[ -e "$saved" || -L "$saved" ]]; then
+            cp -a --remove-destination -- "$saved" "$path" || failed=1
+        else
+            rm -f -- "$path" || failed=1
+        fi
+    done
+    if $WEB_CADDY_TOUCHED; then
+        if $WEB_CADDY_WAS_ACTIVE; then
+            reload_caddy || failed=1
+        elif is_docker_install; then
+            web_compose stop mtproto-mask-caddy || failed=1
+        else
+            systemctl stop mtproto-mask-caddy.service || failed=1
+        fi
+    fi
+    local active_services=()
+    if $WEB_PROXY_WAS_ACTIVE; then active_services+=(mtproto-proxy); fi
+    if $WEB_RELAY_WAS_ACTIVE; then active_services+=(mtproto-web-relay); fi
+    if is_docker_install; then
+        if $WEB_SERVICES_TOUCHED && ((${#active_services[@]} > 0)); then
+            web_compose up -d --pull never --force-recreate --no-deps "${active_services[@]}" || failed=1
+        fi
+    else
+        systemctl daemon-reload || failed=1
+        if $WEB_SERVICES_TOUCHED; then
+            if $WEB_RELAY_WAS_ENABLED; then systemctl enable mtproto-web-relay.service || failed=1; fi
+            if ((${#active_services[@]} > 0)); then systemctl restart "${active_services[@]}" || failed=1; fi
+        fi
+    fi
+    return "$failed"
+}
+
+finish_web() {
+    local status=$? keep_backup=false
+    if $WEB_SNAPSHOT_READY && ! $WEB_COMMITTED; then
+        if restore_web; then
+            info "Restored the previous WEB configuration after setup failed"
+        else
+            keep_backup=true
+            printf 'x WEB rollback was incomplete. Backup: %s\n' "$WEB_BACKUP" >&2
+        fi
+    fi
+    if [[ -n "$WEB_BACKUP" ]] && ! $keep_backup; then rm -rf -- "$WEB_BACKUP"; fi
+    resume_mask_health_monitor
+    return "$status"
+}
+
+begin_web_candidate() {
+    trap finish_web EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    snapshot_web
+    mkdir -p "$CADDY_WEB_DIR/cert"
+    touch "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
+}
+
+validate_proxy_config() {
+    if is_docker_install; then
+        web_compose run --rm --no-deps --pull never --entrypoint /usr/local/bin/mtproto-proxy \
+            mtproto-proxy --check-config /etc/mtproto-proxy/config.toml
+    else
+        "${INSTALL_DIR}/mtproto-proxy" --check-config "$CONFIG_FILE"
+    fi
+}
 
 if $REMOVE; then
+    begin_web_candidate
     : > "$CADDY_WEB_DIR/global.caddy"
     : > "$CADDY_WEB_DIR/site.caddy"
     set_config_value web enabled false
     remove_config_key web only
     remove_config_key web web_only
-    rm -f /etc/letsencrypt/renewal-hooks/deploy/mtproto-web-caddy-reload.sh
+    rm -f -- "$WEB_RENEWAL_HOOK"
+    validate_proxy_config || fail "Invalid proxy configuration after WEB removal"
     if is_docker_install; then
         set_env_value COMPOSE_PROFILES ""
         set_env_value WEB_ONLY false
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" stop mtproto-web-relay >/dev/null 2>&1 || true
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" rm -f mtproto-web-relay >/dev/null 2>&1 || true
+        WEB_SERVICES_TOUCHED=true
+        if grep -Eq '^[[:space:]]+mtproto-web-relay:[[:space:]]*$' "$COMPOSE_FILE"; then
+            web_compose stop mtproto-web-relay >/dev/null
+            web_compose rm -f mtproto-web-relay >/dev/null
+        fi
         if grep -Eq '^[[:space:]]+mtproto-mask-caddy:[[:space:]]*$' "$COMPOSE_FILE" &&
             [[ -f "$CADDYFILE" ]] &&
             grep -Fq 'import /etc/caddy/web/site.caddy' "$CADDYFILE"
@@ -281,10 +415,11 @@ if $REMOVE; then
         else
             info "Caddy WEB import is absent; no Caddy reload is needed"
         fi
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --force-recreate --no-deps mtproto-proxy
+        web_compose up -d --pull never --force-recreate --no-deps mtproto-proxy
     else
-        systemctl disable --now mtproto-web-relay.service >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/mtproto-web-relay.service
+        WEB_SERVICES_TOUCHED=true
+        if [[ -e "$WEB_UNIT" ]]; then systemctl disable --now mtproto-web-relay.service >/dev/null; fi
+        rm -f -- "$WEB_UNIT"
         systemctl daemon-reload
         if [[ -f "$CADDYFILE" ]] && grep -Fq 'import /etc/caddy/web/site.caddy' "$CADDYFILE"; then
             reload_caddy
@@ -293,6 +428,13 @@ if $REMOVE; then
         fi
         systemctl restart mtproto-proxy
     fi
+    sleep 1
+    if is_docker_install; then
+        docker_service_running mtproto-proxy || fail "MTProto data plane failed after WEB removal"
+    else
+        systemctl is-active --quiet mtproto-proxy || fail "MTProto data plane failed after WEB removal"
+    fi
+    WEB_COMMITTED=true
     ok "WEB proxy disabled; ordinary MTProto and Caddy masking remain active"
     exit 0
 fi
@@ -422,25 +564,8 @@ fi
 
 # Validate the existing Caddy tree before replacing any live WEB files. If the
 # candidate fails validation, restore the previous config and certificate pair.
+begin_web_candidate
 validate_caddy || fail "Existing Caddy configuration is invalid; fix it before enabling WEB"
-WEB_BACKUP="$(mktemp -d "${CADDY_WEB_DIR}/.backup.XXXXXX")"
-cp -a "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy" "$CADDY_WEB_DIR/cert" "$WEB_BACKUP/"
-cp -a "$CONFIG_FILE" "$WEB_BACKUP/config.toml"
-WEB_CANDIDATE_VALID=false
-cleanup_web_candidate() {
-    local status=$?
-    if ! $WEB_CANDIDATE_VALID; then
-        cp -a "$WEB_BACKUP/global.caddy" "$WEB_BACKUP/site.caddy" "$CADDY_WEB_DIR/"
-        rm -f "$CADDY_WEB_DIR/cert/fullchain.pem" "$CADDY_WEB_DIR/cert/privkey.pem"
-        cp -a "$WEB_BACKUP/cert/." "$CADDY_WEB_DIR/cert/"
-        cp -a "$WEB_BACKUP/config.toml" "$CONFIG_FILE"
-        info "Restored the previous WEB configuration after setup failed"
-    fi
-    rm -rf -- "$WEB_BACKUP"
-    resume_mask_health_monitor
-    return "$status"
-}
-trap cleanup_web_candidate EXIT
 
 TUNNEL_HOST_IP=""
 BACKEND='127.0.0.1:443'
@@ -583,6 +708,7 @@ verify_web_path() {
 }
 
 WEB_PATH_VERIFIED=false
+validate_proxy_config || fail "Invalid proxy configuration for WEB"
 if is_docker_install; then
     command -v docker >/dev/null 2>&1 || fail "Docker is not installed"
     docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required"
@@ -592,34 +718,21 @@ if is_docker_install; then
     set_env_value WEB_DOMAIN "$WEB_DOMAIN"
     set_env_value WEB_BASE_PATH "${WEB_BASE_PATH:-none}"
     set_env_value WEB_ONLY "$WEB_ONLY"
-    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" pull mtproto-proxy mtproto-web-relay mtproto-mask-caddy
-    reload_caddy
-    WEB_CANDIDATE_VALID=true
-    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --force-recreate mtproto-proxy mtproto-web-relay
+    reload_caddy || fail "Caddy rejected the WEB configuration"
+    WEB_SERVICES_TOUCHED=true
+    web_compose up -d --pull never --force-recreate mtproto-proxy mtproto-web-relay
+    sleep 1
     for _ in $(seq 1 10); do
-        if [[ "$(docker inspect -f '{{.State.Running}}' mtproto-proxy 2>/dev/null || true)" == "true" ]] &&
-            [[ "$(docker inspect -f '{{.State.Running}}' mtproto-web-relay 2>/dev/null || true)" == "true" ]]
-        then
+        if docker_service_running mtproto-proxy && docker_service_running mtproto-web-relay; then
             break
         fi
         sleep 1
     done
-    [[ "$(docker inspect -f '{{.State.Running}}' mtproto-proxy 2>/dev/null || true)" == "true" ]] \
-        || fail "MTProto data plane did not stay running"
-    [[ "$(docker inspect -f '{{.State.Running}}' mtproto-web-relay 2>/dev/null || true)" == "true" ]] \
+    docker_service_running mtproto-proxy || fail "MTProto data plane did not stay running"
+    docker_service_running mtproto-web-relay \
         || fail "WEB relay did not stay running; WEB-only was not activated"
-
-    if is_true "$WEB_ONLY"; then
-        verify_web_path || fail "WEB TLS/WSS/MTProto req_pq probe failed; a new WEB-only gate was not activated"
-        WEB_PATH_VERIFIED=true
-        set_config_value web only true
-        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" up -d --force-recreate --no-deps mtproto-proxy
-        sleep 1
-        [[ "$(docker inspect -f '{{.State.Running}}' mtproto-proxy 2>/dev/null || true)" == "true" ]] \
-            || fail "MTProto data plane failed after WEB-only activation"
-    fi
 else
-    cat > /etc/systemd/system/mtproto-web-relay.service <<EOF
+    cat > "$WEB_UNIT" <<EOF
 [Unit]
 Description=MTProto WEB proxy relay
 After=network-online.target mtproto-proxy.service mtproto-mask-caddy.service
@@ -642,28 +755,34 @@ ProtectSystem=full
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
-    reload_caddy
-    WEB_CANDIDATE_VALID=true
+    reload_caddy || fail "Caddy rejected the WEB configuration"
+    WEB_SERVICES_TOUCHED=true
     systemctl enable mtproto-web-relay.service >/dev/null
     systemctl restart mtproto-proxy mtproto-web-relay.service
+    sleep 1
     systemctl is-active --quiet mtproto-proxy \
         || fail "MTProto data plane did not stay running"
     systemctl is-active --quiet mtproto-web-relay.service \
         || fail "WEB relay did not stay running; WEB-only was not activated"
 
-    if is_true "$WEB_ONLY"; then
-        verify_web_path || fail "WEB TLS/WSS/MTProto req_pq probe failed; a new WEB-only gate was not activated"
-        WEB_PATH_VERIFIED=true
+fi
+
+if is_true "$WEB_ONLY"; then
+    verify_web_path || fail "WEB TLS/WSS/MTProto req_pq probe failed; restoring the previous configuration"
+    if ! is_true "$WEB_PREVIOUS_ONLY"; then
         set_config_value web only true
-        systemctl restart mtproto-proxy
-        sleep 1
-        systemctl is-active --quiet mtproto-proxy \
-            || fail "MTProto data plane failed after WEB-only activation"
+        if is_docker_install; then
+            web_compose up -d --pull never --force-recreate --no-deps mtproto-proxy
+        else
+            systemctl restart mtproto-proxy
+        fi
+        verify_web_path || fail "WEB probe failed after gate activation; restoring the previous configuration"
     fi
+    WEB_PATH_VERIFIED=true
 fi
 
 mkdir -p /etc/letsencrypt/renewal-hooks/deploy
-cat > /etc/letsencrypt/renewal-hooks/deploy/mtproto-web-caddy-reload.sh <<EOF
+cat > "$WEB_RENEWAL_HOOK" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 command -v flock >/dev/null 2>&1 || exit 1
@@ -678,7 +797,7 @@ else
   systemctl reload mtproto-mask-caddy.service
 fi
 EOF
-chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/mtproto-web-caddy-reload.sh
+chmod 0755 "$WEB_RENEWAL_HOOK"
 
 sleep 1
 if $WEB_PATH_VERIFIED || verify_web_path; then
@@ -690,6 +809,7 @@ fi
 WEB_LINK_ADDRESS="$(web_proxy_link_address "$WEB_DOMAIN" "$WEB_BASE_PATH")"
 WEB_LINK_SECRET="$(web_proxy_link_secret "dd${SECRET}" "$WEB_BASE_PATH")" \
     || fail "Could not encode the WEB link secret"
+WEB_COMMITTED=true
 if is_true "$WEB_ONLY"; then
     ok "WEB proxy enabled in WEB-only mode, using the existing Caddy instance"
 else

@@ -764,8 +764,9 @@ short-lived-token WSS, HELLO/WELCOME, a logical stream, and a real MTProto
 deadline, uses only Python's standard library, receives probe material over stdin,
 and never places a permanent secret or bearer URL in argv/logs. Production installers
 ensure Python 3 is present; no pip package is used. Setup validates Caddy before
-replacing its WEB files and restores the previous files/config if candidate validation
-fails. It also checks certificate expiry. Changing an existing WEB domain or base
+replacing its WEB files. If validation, service startup, or a required WEB-only
+probe fails, setup restores the previous configuration and service state. Compose
+setup uses the installed images. It also checks certificate expiry. Changing an existing WEB domain or base
 path invalidates distributed links and live carrier capabilities. `setup_web.sh`
 therefore requires `--force`; installers can use `WEB_FORCE_DOMAIN_CHANGE=true`
 or `WEB_FORCE_BASE_PATH_CHANGE=true` for the corresponding explicit change.
@@ -791,7 +792,7 @@ For a source/systemd installation:
 sudo /opt/mtproto-proxy/setup_web.sh --only web.example.com
 ```
 
-For first activation, setup keeps direct MTProto available until Caddy and `mtproto-web-relay` pass the full `req_pq`/`resPQ` probe, then activates the gate in a final proxy-only restart. A failed probe leaves direct MTProto available. Reinstall preserves an already active gate. `--print-links` and installer summaries emit only `tg://webproxy` links while the gate is active. To restore ordinary MTProto without removing WEB support, run `setup_web.sh --no-only web.example.com` (or rerun the Docker installer with `ENABLE_WEB=true WEB_ONLY=false`).
+For first activation, setup keeps direct MTProto available until Caddy and `mtproto-web-relay` pass the full `req_pq`/`resPQ` probe. It then restarts the proxy to activate the gate, and repeats the probe before committing the change. Failure restores the previous settings and service state. Reinstall preserves an already active gate. `--print-links` and installer summaries emit only `tg://webproxy` links while the gate is active. To restore ordinary MTProto without removing WEB support, run `setup_web.sh --no-only web.example.com` (or rerun the Docker installer with `ENABLE_WEB=true WEB_ONLY=false`).
 
 WEB-only requires Caddy masking and an enabled WEB relay. It is ignored if `[web].enabled=false`, so removing WEB support cannot leave an unreachable all-masked proxy. Existing ordinary `tg://proxy` links do not work until WEB-only is disabled, and `[web].max_sessions` becomes the effective carrier-session ceiling, including temporary availability checks.
 
@@ -1212,6 +1213,11 @@ ssh root@<VPS_IP> 'bash /opt/mtproto-proxy/setup_tunnel.sh /tmp/awg.conf middlep
 > **Note** &nbsp; If WEB mode is already enabled, `setup_tunnel.sh` also refreshes its Caddy listener and relay backend automatically (`10.200.200.1:8444` → `10.200.200.2:443`). Ordinary MTProto and WEB links remain active together.
 
 > **Note** &nbsp; `mtproto-mask-health.timer` probes the local Caddy masking listener every minute. It restarts Caddy on failure and reports a failed check if the listener remains unreachable. The MTProto service is supervised independently.
+
+Masking setup reuses a working HTTP-01 webroot or an existing certificate without
+switching the listener to HTTP-only. It applies the proxy configuration after the
+local HTTPS listener returns 404. A failed setup restores the previous managed
+Caddy configuration, certificate files, and service state.
 
 > **Note** &nbsp; To check tunnel status: `ssh root@<VPS_IP> 'ip netns exec tg_proxy_ns awg show'`
 
