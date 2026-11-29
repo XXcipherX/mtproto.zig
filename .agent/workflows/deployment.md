@@ -255,6 +255,7 @@ Remote tunnel setup currently:
 - Adds host DNAT for the configured proxy port (default `:443`) to `10.200.200.2:<port>` and namespace policy routing so replies go back through the veth path, not the tunnel.
 - Rewrites the systemd unit to run as `mtproto:mtproto` through `ip netns exec tg_proxy_ns /opt/mtproto-proxy/mtproto-proxy ...`, with `Restart=always`, `RestartSec=3`, and the same strict filesystem hardening as the normal unit.
 - Applies one of three modes: `direct` (`use_middle_proxy=false` for regular traffic), `preserve` (leave config as-is), or `middleproxy` (`use_middle_proxy=true`).
+- When adding a missing `[general]` section, retain the config's owner, group, and mode on the same-directory replacement before renaming it into place.
 - Preserves an existing promotion `tag`, and may restore it from `env.sh`.
 - Installs/refreshes the masking health monitor helper when available.
 - Validates all 5 Telegram DCs through the tunnel before finishing.

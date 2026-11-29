@@ -195,14 +195,14 @@ set_use_middle_proxy() {
     fi
 
     local tmp_cfg
-    tmp_cfg="$(mktemp)"
-    {
-        echo "[general]"
-        echo "use_middle_proxy = ${value}"
-        echo ""
-        cat "$cfg"
-    } > "$tmp_cfg"
-    mv "$tmp_cfg" "$cfg"
+    tmp_cfg="$(mktemp "${cfg}.XXXXXX")" || return 1
+    if { printf '[general]\nuse_middle_proxy = %s\n\n' "$value" && cat "$cfg"; } > "$tmp_cfg" &&
+        chown --reference="$cfg" "$tmp_cfg" && chmod --reference="$cfg" "$tmp_cfg" &&
+        mv -fT -- "$tmp_cfg" "$cfg"; then
+        return 0
+    fi
+    rm -f -- "$tmp_cfg"
+    return 1
 }
 
 # ── Validate proxy is installed ─────────────────────────────
