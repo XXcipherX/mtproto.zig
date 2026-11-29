@@ -50,8 +50,16 @@ pub const MessageBlockPool = struct {
     const max_free_blocks: usize = 1024;
 
     allocator: std.mem.Allocator,
+    block_charge: usize = @sizeOf(MsgBlock),
     free_head: ?*MsgBlock = null,
     free_count: usize = 0,
+
+    pub fn initManaged(budget: *ManagedBufferAllocator) MessageBlockPool {
+        return .{
+            .allocator = budget.allocator(),
+            .block_charge = std.mem.alignForward(usize, @sizeOf(MsgBlock), budget.allocation_granularity),
+        };
+    }
 
     pub fn deinit(self: *MessageBlockPool) void {
         var current = self.free_head;
@@ -74,7 +82,7 @@ pub const MessageBlockPool = struct {
             self.free_head = blk.next;
             self.free_count -= 1;
             destroyMsgBlock(self.allocator, blk);
-            reclaimed += @sizeOf(MsgBlock);
+            reclaimed += self.block_charge;
         }
     }
 

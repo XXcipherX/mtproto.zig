@@ -106,7 +106,10 @@ order and slot indices.
 Both per-slot queues own their intrusive page chains; the worker block pool may
 retain wiped pages until teardown. Queue pages, retained free pages, MiddleProxy
 stream buffers, and scratch charge the worker's `ManagedBufferAllocator`
-partition. `proxy/limits.zig` is the single source of truth for the fixed 4 MiB
+partition. With the page allocator, charges and cache reclamation use whole
+runtime pages. Startup admission also rounds separately allocated slots and
+initial MiddleProxy stream buffers, and worker selection rounds each shared
+scratch allocation. `proxy/limits.zig` is the single source of truth for the fixed 4 MiB
 queue ceiling, 256 KiB ME framing headroom, and resulting stream cap; the queue
 and MiddleProxy protocol no longer import the config schema for those values.
 `ConnectionSlot.releaseHandshakeOnly()` drops temporary handshake

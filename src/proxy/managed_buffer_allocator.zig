@@ -11,6 +11,7 @@ const std = @import("std");
 pub const ManagedBufferAllocator = struct {
     child: std.mem.Allocator,
     limit_bytes: usize,
+    allocation_granularity: usize,
     used_bytes: usize = 0,
     peak_bytes: usize = 0,
     denied_allocations: u64 = 0,
@@ -24,6 +25,7 @@ pub const ManagedBufferAllocator = struct {
         return .{
             .child = child,
             .limit_bytes = limit_bytes,
+            .allocation_granularity = if (child.vtable == std.heap.page_allocator.vtable) std.heap.pageSize() else 1,
         };
     }
 
@@ -64,6 +66,12 @@ pub const ManagedBufferAllocator = struct {
         return @ptrCast(@alignCast(ctx));
     }
 
+    fn allocationCharge(self: *const ManagedBufferAllocator, len: usize) ?usize {
+        const mask = self.allocation_granularity - 1;
+        const rounded = std.math.add(usize, len, mask) catch return null;
+        return rounded & ~mask;
+    }
+
     fn alloc(
         ctx: *anyopaque,
         len: usize,
@@ -71,9 +79,13 @@ pub const ManagedBufferAllocator = struct {
         ret_addr: usize,
     ) ?[*]u8 {
         const self = fromContext(ctx);
-        if (!self.reserve(len)) return null;
+        const charge = self.allocationCharge(len) orelse {
+            self.denied_allocations +|= 1;
+            return null;
+        };
+        if (!self.reserve(charge)) return null;
         return self.child.rawAlloc(len, alignment, ret_addr) orelse {
-            self.release(len);
+            self.release(charge);
             return null;
         };
     }
@@ -87,9 +99,14 @@ pub const ManagedBufferAllocator = struct {
     ) bool {
         const self = fromContext(ctx);
         if (new_len == memory.len) return true;
+        const old_charge = self.allocationCharge(memory.len) orelse unreachable;
+        const new_charge = self.allocationCharge(new_len) orelse {
+            self.denied_allocations +|= 1;
+            return false;
+        };
 
-        if (new_len > memory.len) {
-            const extra = new_len - memory.len;
+        if (new_charge > old_charge) {
+            const extra = new_charge - old_charge;
             if (!self.reserve(extra)) return false;
             if (self.child.rawResize(memory, alignment, new_len, ret_addr)) return true;
             self.release(extra);
@@ -97,7 +114,7 @@ pub const ManagedBufferAllocator = struct {
         }
 
         if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        self.release(memory.len - new_len);
+        self.release(old_charge - new_charge);
         return true;
     }
 
@@ -124,7 +141,7 @@ pub const ManagedBufferAllocator = struct {
     ) void {
         const self = fromContext(ctx);
         self.child.rawFree(memory, alignment, ret_addr);
-        self.release(memory.len);
+        self.release(self.allocationCharge(memory.len) orelse unreachable);
     }
 };
 
@@ -148,4 +165,20 @@ test "managed buffer allocator enforces limit and accounts transient growth" {
 
     allocator.free(first);
     try std.testing.expectEqual(@as(usize, 0), budget.used_bytes);
+}
+
+test "managed page allocations charge whole runtime pages" {
+    const page_size = std.heap.pageSize();
+    var budget = ManagedBufferAllocator.init(std.heap.page_allocator, 2 * page_size);
+    const allocator = budget.allocator();
+    const small = try allocator.alloc(u8, 1);
+    defer allocator.free(small);
+    try std.testing.expectEqual(page_size, budget.used_bytes);
+    try std.testing.expectError(error.OutOfMemory, allocator.alloc(u8, page_size + 1));
+
+    var full = try allocator.alloc(u8, page_size);
+    defer allocator.free(full);
+    try std.testing.expect(allocator.resize(full, page_size - 1));
+    full = full[0 .. page_size - 1];
+    try std.testing.expectEqual(2 * page_size, budget.used_bytes);
 }

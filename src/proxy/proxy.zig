@@ -240,7 +240,9 @@ fn freeUserHmacs(allocator: std.mem.Allocator, contexts: []tls.PreparedHmacState
 /// selecting workers automatically or admitting an explicit count.
 fn minWorkerManagedBytes(cfg: *const Config) u64 {
     if (!cfg.requiresMiddleProxyRuntime()) return min_worker_managed_bytes;
-    const scratch: u64 = @intCast(cfg.middleProxySharedScratchBytes());
+    const page_size = std.heap.pageSize();
+    const scratch: u64 = std.mem.alignForward(usize, cfg.middleProxyC2sScratchBytes(), page_size) +
+        std.mem.alignForward(usize, cfg.middleProxyS2cScratchBytes(), page_size);
     return @max(min_worker_managed_bytes, scratch + 4 * 1024 * 1024);
 }
 
@@ -1437,7 +1439,7 @@ const EventLoop = struct {
             state.allocator,
             managed_buffer_limit,
         );
-        loop.message_block_pool = .{ .allocator = loop.managed_buffers.allocator() };
+        loop.message_block_pool = MessageBlockPool.initManaged(&loop.managed_buffers);
         loop.managed_buffers.pressure_handler = .{
             .context = &loop.message_block_pool,
             .reclaim = MessageBlockPool.reclaimForPressure,

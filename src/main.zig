@@ -155,7 +155,7 @@ fn percentOfMemory(value: u64, percent: u8) u64 {
     return @intCast((@as(u128, value) * @as(u128, percent)) / 100);
 }
 
-fn estimateCapacity(cfg: *const config.Config, total_ram_bytes: u64) CapacityEstimate {
+fn estimateCapacity(cfg: *const config.Config, total_ram_bytes: u64, page_size: usize) CapacityEstimate {
     // Guaranteed per-connection baseline in the epoll model. Relay queue pages,
     // MiddleProxy growth and its scratch are charged to one process
     // runtime-enforced managed budget (partitioned if workers > 1) instead of
@@ -164,10 +164,11 @@ fn estimateCapacity(cfg: *const config.Config, total_ram_bytes: u64) CapacityEst
     // reads now use one scratch buffer per event loop rather than 4 KiB/slot.
     // Include the native AES backend's expanded keys without reducing the
     // original conservative 6 KiB allowance on hardware-AES targets.
-    const tls_working_bytes: u64 = connection.slot_working_memory_bytes;
+    // ConnectionPool allocates each slot separately from the page allocator.
+    const tls_working_bytes: u64 = std.mem.alignForward(usize, connection.slot_working_memory_bytes, page_size);
     const requires_middle_proxy_runtime = cfg.requiresMiddleProxyRuntime();
     const managed_initial_per_conn_bytes: u64 = if (requires_middle_proxy_runtime)
-        @intCast(config.Config.middle_proxy_initial_stream_buffer_bytes * 2)
+        2 * @as(u64, std.mem.alignForward(usize, config.Config.middle_proxy_initial_stream_buffer_bytes, page_size))
     else
         0;
     const overhead_bytes: u64 = 2 * 1024;
@@ -658,7 +659,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const capacity_estimate = if (resources.detectEffectiveMemoryBytes(allocator, io)) |memory_limit|
-        estimateCapacity(&cfg, memory_limit)
+        estimateCapacity(&cfg, memory_limit, std.heap.pageSize())
     else
         null;
 
@@ -780,8 +781,8 @@ test "capacity estimate accounts for mandatory DC 203 MiddleProxy overhead" {
     defer media_cfg.deinit(std.testing.allocator);
 
     const total_ram_bytes: u64 = 2 * 1024 * 1024 * 1024;
-    const direct_est = estimateCapacity(&direct_cfg, total_ram_bytes);
-    const media_est = estimateCapacity(&media_cfg, total_ram_bytes);
+    const direct_est = estimateCapacity(&direct_cfg, total_ram_bytes, 4096);
+    const media_est = estimateCapacity(&media_cfg, total_ram_bytes, 4096);
 
     try std.testing.expectEqual(media_est.managed_initial_per_conn_bytes, direct_est.managed_initial_per_conn_bytes);
     try std.testing.expectEqual(media_est.per_conn_bytes, direct_est.per_conn_bytes);
@@ -798,7 +799,7 @@ test "capacity estimate reserves one shared managed buffer pool" {
     defer cfg.deinit(std.testing.allocator);
 
     const total_ram_bytes: u64 = 960 * 1024 * 1024;
-    const est = estimateCapacity(&cfg, total_ram_bytes);
+    const est = estimateCapacity(&cfg, total_ram_bytes, 4096);
 
     try std.testing.expectEqual(@as(u64, 416 * 1024 * 1024), est.allocatable_bytes);
     try std.testing.expectEqual(@as(u64, 208 * 1024 * 1024), est.managed_burst_reserve_bytes);
@@ -814,7 +815,7 @@ test "capacity estimate reserves one shared managed buffer pool" {
         0
     else
         15 * 32 * @sizeOf(usize);
-    const expected_per_conn_bytes = 40 * 1024 + 8 * extra_keys_per_context;
+    const expected_per_conn_bytes = 34 * 1024 + std.mem.alignForward(u64, 6 * 1024 + 8 * extra_keys_per_context, 4096);
     try std.testing.expectEqual(expected_per_conn_bytes, est.per_conn_bytes);
     try std.testing.expectEqual(
         @as(u32, @intCast(208 * 1024 * 1024 / expected_per_conn_bytes)),
@@ -847,6 +848,11 @@ test "capacity estimate reserves one shared managed buffer pool" {
         proxy.default_managed_buffer_limit_bytes,
         managedBufferLimitForConnections(null, 256),
     );
+
+    const large_pages = estimateCapacity(&cfg, total_ram_bytes, 64 * 1024);
+    try std.testing.expectEqual(@as(u64, 128 * 1024), large_pages.managed_initial_per_conn_bytes);
+    try std.testing.expect(large_pages.per_conn_bytes >= 194 * 1024);
+    try std.testing.expect(large_pages.safe_connections < est.safe_connections);
 }
 
 test "capacity estimate handles the largest finite cgroup v2 limit" {
@@ -856,7 +862,7 @@ test "capacity estimate handles the largest finite cgroup v2 limit" {
     };
     defer cfg.deinit(std.testing.allocator);
 
-    const est = estimateCapacity(&cfg, std.math.maxInt(u64));
+    const est = estimateCapacity(&cfg, std.math.maxInt(u64), 4096);
     try std.testing.expectEqual(std.math.maxInt(u64), est.effective_memory_bytes);
     try std.testing.expectEqual(std.math.maxInt(u32), est.safe_connections);
 }

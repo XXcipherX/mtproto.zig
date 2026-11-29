@@ -1392,6 +1392,9 @@ Before rejecting an allocation at a worker's dynamic-buffer limit, the ordinary
 proxy releases enough free cached queue pages for one retry. Active output and
 MiddleProxy buffers stay owned, and replacement growth still counts both old
 and new storage. The cache remains available when allocations fit the budget.
+The ordinary proxy rounds each page-backed allocation to the actual OS page
+size for the worker budget and the connection capacity estimate. Linux hosts
+with larger pages can therefore have a lower safe connection count.
 
 > **Operational note** &nbsp; `deploy/mtproto-proxy.service` ships with `LimitNOFILE=131582` to allow higher custom caps when needed. Default `max_connections=512` is tuned for small VPS profiles; increase it only after capacity testing.
 
