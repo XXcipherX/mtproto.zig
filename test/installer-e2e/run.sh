@@ -105,7 +105,7 @@ assert_no_alt_svc() {
 verify_install() {
     local expected_image_id
     expected_image_id="$(docker exec "$CONTAINER" docker image inspect -f '{{.Id}}' "$INSTALL_IMAGE")"
-    docker exec \
+    docker exec -i \
         -e INSTALL_DIR="$INSTALL_DIR" \
         -e COMPOSE_FILE="$COMPOSE_FILE" \
         -e ENV_FILE="$ENV_FILE" \
@@ -114,6 +114,17 @@ verify_install() {
         -e EXPECTED_IMAGE_ID="$expected_image_id" \
         "$CONTAINER" bash -s <<'CONTAINER_TEST'
 set -Eeuo pipefail
+
+reject_config_pattern() {
+    local pattern="$1"
+    shift
+    if grep -Er -- "$pattern" "$@" >/dev/null; then
+        printf 'Unexpected configuration matching %s in %s\n' "$pattern" "$*" >&2
+        return 1
+    else
+        test "$?" -eq 1
+    fi
+}
 
 test -f "$CONFIG_FILE"
 test -f "$COMPOSE_FILE"
@@ -141,14 +152,13 @@ grep -F "MTPROTO_IMAGE=$INSTALL_IMAGE" "$ENV_FILE" >/dev/null
 grep -F 'command: ["web-relay", "/etc/mtproto-proxy/config.toml"]' "$COMPOSE_FILE" >/dev/null
 grep -F 'servers 127.0.0.1:8443 {' "$INSTALL_DIR/Caddyfile.mask" >/dev/null
 grep -F 'protocols h1 h2' "$INSTALL_DIR/Caddyfile.mask" >/dev/null
-! grep -Eq 'protocols .*h3' "$INSTALL_DIR/Caddyfile.mask"
 grep -F 'protocols h1 h2' "$INSTALL_DIR/caddy/web/global.caddy" >/dev/null
-! grep -Eq 'protocols .*h3' "$INSTALL_DIR/caddy/web/global.caddy"
-! grep -R -F 'header_up X-Forwarded-For' "$INSTALL_DIR/caddy/web"
+reject_config_pattern 'protocols .*h3' "$INSTALL_DIR/Caddyfile.mask" "$INSTALL_DIR/caddy/web/global.caddy"
+reject_config_pattern 'header_up X-Forwarded-For' "$INSTALL_DIR/caddy/web"
 grep -F -- '-Via' "$INSTALL_DIR/caddy/web/site.caddy" >/dev/null
 grep -F 'reverse_proxy 127.0.0.1:8081 {' "$INSTALL_DIR/caddy/web/site.caddy" >/dev/null
 grep -F 'handle_errors {' "$INSTALL_DIR/caddy/web/site.caddy" >/dev/null
-! grep -Eq '@web_bridge_(page|socket)|query (bridge|b)=\*' "$INSTALL_DIR/caddy/web/site.caddy"
+reject_config_pattern '@web_bridge_(page|socket)|query (bridge|b)=\*' "$INSTALL_DIR/caddy/web/site.caddy"
 if grep -Rqi -- 'nginx' "$INSTALL_DIR"; then
     echo "installer unexpectedly generated an nginx artifact" >&2
     exit 1
@@ -202,7 +212,7 @@ CONTAINER_TEST
 }
 
 verify_masking_maintenance_lock() {
-    docker exec "$CONTAINER" bash -s <<'CONTAINER_TEST'
+    docker exec -i "$CONTAINER" bash -s <<'CONTAINER_TEST'
 set -Eeuo pipefail
 
 lock_file=/run/mtproto-mask-caddy.lock
@@ -320,6 +330,18 @@ echo 'add-user E2E passed'
 CONTAINER_TEST
 }
 
+verify_installer_log() {
+    local log="$1"
+    grep -F 'Authenticated WEB path reached Telegram (req_pq/resPQ)' "$log" >/dev/null
+    grep -F 'nfqws service started' "$log" >/dev/null
+    if grep -E 'Cannot enable firewall restoration|nfqws setup failed|Unnecessary header_up X-Forwarded-For|Caddyfile input is not formatted' "$log"; then
+        echo "Unexpected installer diagnostic in $log" >&2
+        return 1
+    else
+        test "$?" -eq 1
+    fi
+}
+
 echo "::group::Build isolated ${BASE_IMAGE} host"
 docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" -t "$TEST_IMAGE" "$ROOT/test/installer-e2e"
 echo "::endgroup::"
@@ -390,11 +412,7 @@ echo "::endgroup::"
 
 echo "::group::Fresh Docker Compose install"
 run_installer 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.install.log"
-grep -F 'Authenticated WEB path reached Telegram (req_pq/resPQ)' "$LOG_DIR/${SAFE_IMAGE}.install.log" >/dev/null
-grep -F 'nfqws service started' "$LOG_DIR/${SAFE_IMAGE}.install.log" >/dev/null
-! grep -Eq 'Cannot enable firewall restoration|nfqws setup failed' "$LOG_DIR/${SAFE_IMAGE}.install.log"
-! grep -Eq 'Unnecessary header_up X-Forwarded-For|Caddyfile input is not formatted' \
-    "$LOG_DIR/${SAFE_IMAGE}.install.log"
+verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.install.log"
 verify_install 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.verify.log"
 verify_masking_maintenance_lock 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.maintenance-lock.log"
 echo "::endgroup::"
@@ -408,11 +426,7 @@ echo "::endgroup::"
 echo "::group::Idempotent reinstall"
 before_hash="$(docker exec "$CONTAINER" sha256sum "$CONFIG_FILE" | awk '{print $1}')"
 run_installer 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.reinstall.log"
-grep -F 'Authenticated WEB path reached Telegram (req_pq/resPQ)' "$LOG_DIR/${SAFE_IMAGE}.reinstall.log" >/dev/null
-grep -F 'nfqws service started' "$LOG_DIR/${SAFE_IMAGE}.reinstall.log" >/dev/null
-! grep -Eq 'Cannot enable firewall restoration|nfqws setup failed' "$LOG_DIR/${SAFE_IMAGE}.reinstall.log"
-! grep -Eq 'Unnecessary header_up X-Forwarded-For|Caddyfile input is not formatted' \
-    "$LOG_DIR/${SAFE_IMAGE}.reinstall.log"
+verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.reinstall.log"
 after_hash="$(docker exec "$CONTAINER" sha256sum "$CONFIG_FILE" | awk '{print $1}')"
 if [[ "$before_hash" != "$after_hash" ]]; then
     echo "config.toml changed across identical installer rerun" >&2
