@@ -346,7 +346,7 @@ fn validateTlsHandshakeImpl(
 /// Fields patched at runtime (the offered cipher is selected by the cipher builder):
 /// - Server Random (offset 11..43): HMAC-SHA256 digest
 /// - Session ID (offset 44..76): echoed from ClientHello
-/// - X25519 key (offset 95..127): fresh random key
+/// - X25519 key (offset 95..127): freshly derived public key
 ///
 /// The client (ConnectionSocket.cpp) validates the response by:
 /// - Checking for `\x16\x03\x03` prefix (ServerHello record)
@@ -453,16 +453,16 @@ pub fn buildServerHelloWithTemplateInto(
 // is a passive group-downgrade tell, so when the client provided a 0x11ec
 // key_share we emit a 0x11ec ServerHello key_share of the correct wire size.
 //
-// The ML-KEM ciphertext bytes are intentionally high-entropy placeholders,
-// not a real encapsulation; the X25519 suffix is a canonical derived public
-// key. MTProto FakeTLS clients validate framing plus the server-random HMAC.
+// FakeTLS clients check framing and the server-random HMAC without decapsulation.
+// Model the ML-KEM ciphertext's compressed coefficients and derive a fresh
+// X25519 public key for the suffix.
 
 pub const pq_named_group: u16 = 0x11ec;
 /// X25519MLKEM768 client share: ML-KEM-768 public key (1184) || X25519 (32).
 const pq_client_key_share_len: usize = 1216;
-const pq_mlkem_ciphertext_len: usize = 1088;
+const pq_mlkem_ciphertext_len = std.crypto.kem.ml_kem.MLKem768.ciphertext_length;
 /// X25519MLKEM768 server share: ML-KEM-768 ciphertext (1088) || X25519 (32).
-const pq_key_share_len: usize = 1120;
+const pq_key_share_len: usize = pq_mlkem_ciphertext_len + 32;
 /// PQ ServerHello record length: 5(rec hdr)+4(hs hdr)+2(ver)+32(rand)+1+32(sid)
 /// +2(cipher)+1(comp)+2(extlen)+6(supported_versions)+4(ks ext hdr)
 /// +2(group)+2(keylen)+1120(key) = 1215.
@@ -473,6 +473,37 @@ pub const pq_server_hello_len: usize = pq_server_hello_record_len + 6 + 5 + fake
 const pq_key_offset: usize = 95;
 /// Offset of the fake AppData body inside the PQ response.
 const pq_appdata_offset: usize = pq_server_hello_record_len + 6 + 5;
+
+const mlkem_q = 3329;
+
+// Each integer in [0, q^4) corresponds to exactly one tuple of four field
+// elements. FIPS 203 (4.7) rounds each element before little-endian ByteEncode.
+// Uniform output bytes would lose the unequal bin sizes (GHSA-6x7m-3xqv-jc6p).
+fn encodeMlKemGroup(comptime d: comptime_int, sample: u64) u64 {
+    var digits = sample;
+    var word: u64 = 0;
+    inline for (0..4) |i| {
+        const x: u32 = @intCast(digits % mlkem_q);
+        digits /= mlkem_q;
+        const compressed = (((x << d) + mlkem_q / 2) / mlkem_q) & ((1 << d) - 1);
+        word |= @as(u64, compressed) << (i * d);
+    }
+    return word;
+}
+
+fn fillMlKem768Ciphertext(out: *[pq_mlkem_ciphertext_len]u8) void {
+    const limit = mlkem_q * mlkem_q * mlkem_q * mlkem_q;
+    // c1: 3 x 256 ten-bit coefficients. c2: 256 four-bit coefficients.
+    comptime std.debug.assert(192 * 5 + 64 * 2 == pq_mlkem_ciphertext_len);
+    for (0..192) |i| {
+        const word = encodeMlKemGroup(10, crypto.randomRange(u64, limit));
+        std.mem.writeInt(u40, out[i * 5 ..][0..5], @intCast(word), .little);
+    }
+    for (0..64) |i| {
+        const word = encodeMlKemGroup(4, crypto.randomRange(u64, limit));
+        std.mem.writeInt(u16, out[960 + i * 2 ..][0..2], @intCast(word), .little);
+    }
+}
 
 /// Return true when the ClientHello carries a key_share entry for X25519MLKEM768.
 pub fn clientOffersPqKeyShare(handshake: []const u8) bool {
@@ -544,7 +575,7 @@ pub fn buildServerHelloPqInto(
     std.mem.writeInt(u16, response[89..][0..2], @intCast(4 + pq_key_share_len), .big);
     std.mem.writeInt(u16, response[91..][0..2], pq_named_group, .big);
     std.mem.writeInt(u16, response[93..][0..2], @intCast(pq_key_share_len), .big);
-    crypto.randomBytes(response[pq_key_offset..][0..pq_mlkem_ciphertext_len]);
+    fillMlKem768Ciphertext(response[pq_key_offset..][0..pq_mlkem_ciphertext_len]);
     const x25519_key = try randomX25519PublicKey();
     @memcpy(response[pq_key_offset + pq_mlkem_ciphertext_len ..][0..32], &x25519_key);
 
@@ -1346,6 +1377,97 @@ fn expectServerHelloTestHmac(response: []const u8, secret: []const u8, digest: *
     try std.testing.expectEqualSlices(u8, &expected, response[tmpl_random_offset..][0..32]);
 }
 
+fn expectServerX25519(bytes: [32]u8) !void {
+    const Curve = std.crypto.ecc.Curve25519;
+    try Curve.rejectNonCanonical(bytes);
+    const point = Curve.fromBytes(bytes);
+    const u = point.x;
+    const square = u.sq();
+    try std.testing.expect(square.mul(u).add(square.mul32(486662)).add(u).isSquare());
+    // Unclamped multiplication rejects low-order points, then must return the
+    // identity for a point in the prime-order subgroup.
+    var order: [32]u8 = undefined;
+    std.mem.writeInt(u256, &order, Curve.scalar.field_order, .little);
+    try std.testing.expectError(error.IdentityElement, point.mul(order));
+}
+
+// Independent rational rounding via quotient and remainder, including wrap to 0.
+fn referenceCompression(x: u32, scale: u32) u32 {
+    const n = x * scale;
+    return (n / 3329 + @as(u32, @intFromBool(2 * (n % 3329) > 3329))) % scale;
+}
+
+test "ML-KEM encoding covers every field element in each packed position" {
+    inline for (.{ 10, 4 }) |d| {
+        const scale = 1 << d;
+        for (0..3329) |x| {
+            var sample: u64 = 0;
+            var expected: u64 = 0;
+            for (0..4) |i| {
+                const element = (x + i) % 3329;
+                sample = sample * 3329 + element;
+                expected = expected * scale + referenceCompression(@intCast(element), scale);
+            }
+            try std.testing.expectEqual(expected, encodeMlKemGroup(d, sample));
+        }
+    }
+}
+
+fn countWideBins(ct: *const [1088]u8, sizes: *const [1024]u8) usize {
+    var hits: usize = 0;
+    for (0..768) |i| {
+        const offset = i * 10 / 8;
+        const pair = std.mem.readInt(u16, ct[offset..][0..2], .little);
+        const coefficient = (pair >> @intCast(i * 10 % 8)) & 1023;
+        if (sizes[coefficient] == 4) hits += 1;
+    }
+    return hits;
+}
+
+test "hybrid ServerHello coefficient distribution agrees with ML-KEM-768 on both builder paths" {
+    var sizes: [1024]u8 = @splat(0);
+    for (0..3329) |x| sizes[referenceCompression(@intCast(x), 1024)] += 1;
+    const K = std.crypto.kem.ml_kem.MLKem768;
+    const kp = try K.KeyPair.generateDeterministic(@splat(0x5a));
+    const secret: [16]u8 = @splat(0x42);
+    const digest: [32]u8 = @splat(0x71);
+    const sid: [32]u8 = @splat(0x39);
+    var scratch: [pq_server_hello_len]u8 = undefined;
+    var hits: [4]usize = @splat(0);
+    var previous: [1088]u8 = undefined;
+    var nibbles: [16]usize = @splat(0);
+    var prng = std.Random.DefaultPrng.init(42);
+    for (0..32) |i| {
+        const seed: [K.encaps_seed_length]u8 = @splat(@intCast(i));
+        const real = kp.public_key.encapsDeterministic(&seed);
+        hits[0] += countWideBins(&real.ciphertext, &sizes);
+        var uniform: [1088]u8 = undefined;
+        prng.random().bytes(&uniform);
+        hits[1] += countWideBins(&uniform, &sizes);
+
+        const into = try buildServerHelloPqInto(&scratch, &secret, &digest, &sid, null, default_fake_cert_size);
+        const owned = try buildServerHelloPq(std.testing.allocator, &secret, &digest, &sid, null, default_fake_cert_size);
+        defer std.testing.allocator.free(owned);
+        for ([_][]const u8{ into, owned }, 0..) |response, path| {
+            const ct = response[95..1183];
+            try expectServerX25519(response[1183..1215].*);
+            hits[2 + path] += countWideBins(ct, &sizes);
+            if (i != 0 or path != 0) try std.testing.expect(!std.mem.eql(u8, &previous, ct));
+            previous = ct.*;
+            for (ct[960..]) |byte| {
+                nibbles[byte & 15] += 1;
+                nibbles[byte >> 4] += 1;
+            }
+        }
+    }
+    // 24576 samples per path: about 7590 (sigma ~72) vs 6168 for raw bytes.
+    try std.testing.expect(hits[1] < 6900);
+    for ([_]usize{ hits[0], hits[2], hits[3] }) |count| {
+        try std.testing.expect(count >= 6900 and count <= 8300);
+    }
+    for (nibbles) |count| try std.testing.expect(count >= 700 and count <= 1350);
+}
+
 test "ServerHello into builders preserve allocated wire invariants at every cert size" {
     const allocator = std.testing.allocator;
     const secret: [16]u8 = @splat(0x42);
@@ -1400,6 +1522,11 @@ test "ServerHello into builders preserve allocated wire invariants at every cert
             try std.testing.expectEqualSlices(u8, &sid, response[tmpl_session_id_offset..][0..32]);
             try std.testing.expectEqual(@as(?usize, cert_size), firstAppDataRecordLen(response));
             try std.testing.expectEqual(@as(u8, 0), response[key_start + key_len - 1] & 0x80);
+            const x_offset = key_start + key_len - 32;
+            try expectServerX25519(response[x_offset..][0..32].*);
+            try expectServerX25519(allocated[x_offset..][0..32].*);
+            try std.testing.expect(!std.mem.eql(u8, allocated[x_offset..][0..32], response[x_offset..][0..32]));
+            if (pq) try std.testing.expect(!std.mem.eql(u8, allocated[95..1183], response[95..1183]));
             try std.testing.expect(!std.mem.eql(u8, allocated[prefix_len..], response[prefix_len..]));
             try expectServerHelloTestHmac(response, &secret, &digest);
             try expectServerHelloTestHmac(allocated, &secret, &digest);
