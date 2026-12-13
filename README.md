@@ -233,7 +233,7 @@ bash test/run_fuzz.sh 1M deep-fuzz-artifacts 40m
 # Fast microbenchmark for C2S encapsulation
 make bench
 
-# Structurally valid FakeTLS authentication benchmark
+# FakeTLS authentication and separate scratch ServerHello timings (up to 20000 per group)
 zig build -Doptimize=fast bench -- handshake --iterations=500000
 
 # Full obfuscated-handshake path; 1/4 use inline candidate storage,
@@ -282,7 +282,7 @@ The GitHub workflow additionally covers default `fast` and optional hardened
 `safe` builds and real-process relay E2E, PIE output,
 Linux `x86_64`, deploy-target `x86_64_v3+aes`, Linux `aarch64`, Docker build smoke,
 and genuine `fast` tests and benchmark/soak paths. The benchmark job records
-FakeTLS validation plus single, inline-four and heap-eight handshake candidate paths
+FakeTLS validation, classical and hybrid ServerHello construction, and single, inline-four and heap-eight handshake candidate paths
 as downloadable artifacts; these are regression signals, not noisy shared-runner
 pass/fail thresholds. The ARM64 job runs the unit tests, real daemon smoke and a short soak natively on GitHub's official
 `ubuntu-26.04-arm` runner; the existing aarch64 cross-build remains as an

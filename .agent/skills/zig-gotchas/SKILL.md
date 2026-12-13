@@ -255,6 +255,8 @@ processes after changing shared access settings.
 - Give `@memcpy` literal sources an explicit array type, such as `&[_]u8{ ... }`. Unlike calls with a typed slice parameter, this builtin does not coerce `&.{ ... }` from a tuple into an indexable byte array. `zig fmt` and `zig ast-check` do not perform semantic type checking, so passing those checks cannot confirm test compilation; always honor the user's limits on local builds and tests.
 - When translating an error union into a narrower error set, return the `else => |remaining|` switch capture after handling excluded errors. The outer `catch |err|` variable keeps the full source error set; returning it from `else` can fail compilation even though earlier branches handled those errors (for example WEB accept maps WouldBlock to null and Unexpected to UnexpectedAccept).
 - Handshake benchmarks must use protocol-valid vectors and the production
+  ServerHello scratch builders for separate X25519 and hybrid timings. Keep the
+  handshake-path benchmark on the production
   candidate-store adapter. Keep 1/4/8-candidate results as comparable CI
   artifacts; do not turn shared-runner timing into a hard pass/fail threshold.
 - For substantial behavior changes, update `README.md` and relevant `.agent` docs in the same change.

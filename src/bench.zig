@@ -157,6 +157,26 @@ fn runHandshakeBench(allocator: std.mem.Allocator, iterations: usize) !void {
         operationsPerSecond(iterations, elapsed_ns),
         checksum,
     });
+
+    // Measure response construction separately from the much cheaper validation.
+    const template = tls.buildServerHelloTemplate(42);
+    const samples = @min(iterations, 20_000);
+    var scratch: [tls.max_server_hello_len]u8 = undefined;
+    for ([_]bool{ false, true }) |pq| {
+        var start: i128 = undefined;
+        for (0..samples + 100) |round| {
+            if (round == 100) start = runtime_time.monotonicNano();
+            const response = if (pq)
+                try tls.buildServerHelloPqInto(&scratch, &bench_secret, handshake[11..43], handshake[44..76], 0x1301, tls.default_fake_cert_size)
+            else
+                try tls.buildServerHelloWithTemplateInto(&scratch, &template, &bench_secret, handshake[11..43], handshake[44..76], 0x1301);
+            std.mem.doNotOptimizeAway(response.ptr);
+        }
+        const duration = positiveElapsedNs(start);
+        std.debug.print("ServerHello {s} iterations={d} ns_per_op={d}\n", .{
+            if (pq) "X25519MLKEM768" else "X25519", samples, elapsedNsPerOp(duration, samples),
+        });
+    }
 }
 
 fn runHandshakePathBench(allocator: std.mem.Allocator, opts: Options) !void {
