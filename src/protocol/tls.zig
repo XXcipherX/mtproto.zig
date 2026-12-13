@@ -491,16 +491,16 @@ fn encodeMlKemGroup(comptime d: comptime_int, sample: u64) u64 {
     return word;
 }
 
-fn fillMlKem768Ciphertext(out: *[pq_mlkem_ciphertext_len]u8) void {
+fn fillMlKem768Ciphertext(out: *[pq_mlkem_ciphertext_len]u8, rng: anytype) void {
     const limit = mlkem_q * mlkem_q * mlkem_q * mlkem_q;
     // c1: 3 x 256 ten-bit coefficients. c2: 256 four-bit coefficients.
     comptime std.debug.assert(192 * 5 + 64 * 2 == pq_mlkem_ciphertext_len);
     for (0..192) |i| {
-        const word = encodeMlKemGroup(10, crypto.randomRange(u64, limit));
+        const word = encodeMlKemGroup(10, rng.randomRange(u64, limit));
         std.mem.writeInt(u40, out[i * 5 ..][0..5], @intCast(word), .little);
     }
     for (0..64) |i| {
-        const word = encodeMlKemGroup(4, crypto.randomRange(u64, limit));
+        const word = encodeMlKemGroup(4, rng.randomRange(u64, limit));
         std.mem.writeInt(u16, out[960 + i * 2 ..][0..2], @intCast(word), .little);
     }
 }
@@ -575,7 +575,7 @@ pub fn buildServerHelloPqInto(
     std.mem.writeInt(u16, response[89..][0..2], @intCast(4 + pq_key_share_len), .big);
     std.mem.writeInt(u16, response[91..][0..2], pq_named_group, .big);
     std.mem.writeInt(u16, response[93..][0..2], @intCast(pq_key_share_len), .big);
-    fillMlKem768Ciphertext(response[pq_key_offset..][0..pq_mlkem_ciphertext_len]);
+    fillMlKem768Ciphertext(response[pq_key_offset..][0..pq_mlkem_ciphertext_len], crypto);
     const x25519_key = try randomX25519PublicKey();
     @memcpy(response[pq_key_offset + pq_mlkem_ciphertext_len ..][0..32], &x25519_key);
 
@@ -1383,12 +1383,39 @@ fn expectServerX25519(bytes: [32]u8) !void {
     const point = Curve.fromBytes(bytes);
     const u = point.x;
     const square = u.sq();
-    try std.testing.expect(square.mul(u).add(square.mul32(486662)).add(u).isSquare());
-    // Unclamped multiplication rejects low-order points, then must return the
-    // identity for a point in the prime-order subgroup.
+    if (!square.mul(u).add(square.mul32(486662)).add(u).isSquare()) return error.OnTwist;
+    // The ladder reports both infinity and (0,0) as IdentityElement. Instead
+    // require u([L+1]P) = u(P). The minus sign would imply [L+2]P = O,
+    // impossible for nonzero P since gcd(L+2, 8L) = 1. mul rejects low order.
+    var scalar: [32]u8 = undefined;
+    std.mem.writeInt(u256, &scalar, Curve.scalar.field_order + 1, .little);
+    const result = try point.mul(scalar);
+    if (!result.x.equivalent(u)) return error.UnexpectedSubgroup;
+}
+
+test "ServerHello X25519 check rejects twist, low order and mixed order points" {
+    const Curve = std.crypto.ecc.Curve25519;
+    const p = (1 << 255) - 19;
+    var bytes: [32]u8 = undefined;
+    std.mem.writeInt(u256, &bytes, 9, .little); // RFC 7748 base point
+    try expectServerX25519(bytes);
+    bytes[31] |= 0x80;
+    try std.testing.expectError(error.NonCanonical, expectServerX25519(bytes));
+    std.mem.writeInt(u256, &bytes, p + 9, .little);
+    try std.testing.expectError(error.NonCanonical, expectServerX25519(bytes));
+    try std.testing.expectError(error.WeakPublicKey, expectServerX25519(@splat(0)));
+    std.mem.writeInt(u256, &bytes, 1, .little);
+    try std.testing.expectError(error.WeakPublicKey, expectServerX25519(bytes));
+    std.mem.writeInt(u256, &bytes, 2, .little);
+    try std.testing.expectError(error.OnTwist, expectServerX25519(bytes));
+
+    // Adding T = (0,0) to the base point inverts u. Since L is odd,
+    // [L](B + T) = T, reproducing the old false positive on Zig 0.17.1.
+    std.mem.writeInt(u256, &bytes, @divExact(5 * p + 1, 9), .little);
     var order: [32]u8 = undefined;
     std.mem.writeInt(u256, &order, Curve.scalar.field_order, .little);
-    try std.testing.expectError(error.IdentityElement, point.mul(order));
+    try std.testing.expectError(error.IdentityElement, Curve.fromBytes(bytes).mul(order));
+    try std.testing.expectError(error.UnexpectedSubgroup, expectServerX25519(bytes));
 }
 
 // Independent rational rounding via quotient and remainder, including wrap to 0.
@@ -1398,6 +1425,7 @@ fn referenceCompression(x: u32, scale: u32) u32 {
 }
 
 test "ML-KEM encoding covers every field element in each packed position" {
+    var c2: [16]usize = @splat(0);
     inline for (.{ 10, 4 }) |d| {
         const scale = 1 << d;
         for (0..3329) |x| {
@@ -1408,9 +1436,49 @@ test "ML-KEM encoding covers every field element in each packed position" {
                 sample = sample * 3329 + element;
                 expected = expected * scale + referenceCompression(@intCast(element), scale);
             }
-            try std.testing.expectEqual(expected, encodeMlKemGroup(d, sample));
+            const encoded = encodeMlKemGroup(d, sample);
+            try std.testing.expectEqual(expected, encoded);
+            if (d == 4) c2[encoded & 15] += 1;
         }
     }
+    // Each position traverses the field once. Rounding wraps the last 104
+    // inputs to zero alongside 0..104. Only this bin has an extra preimage.
+    try std.testing.expectEqual(@as(usize, 209), c2[0]);
+    for (c2[1..]) |count| try std.testing.expectEqual(@as(usize, 208), count);
+}
+
+test "ML-KEM-768 ciphertext matches independent packing of all 1088 bytes" {
+    const Draws = struct {
+        samples: [256]u64 = @splat(0),
+        used: usize = 0,
+
+        fn randomRange(self: *@This(), comptime T: type, limit: T) T {
+            std.debug.assert(limit == 3329 * 3329 * 3329 * 3329);
+            const sample = self.samples[self.used];
+            self.used += 1;
+            return sample;
+        }
+    };
+    var draws: Draws = .{};
+    var expected: [1088]u8 = @splat(0);
+    // Build the input draws from known coefficients. Pack the reference one
+    // coefficient at a time, independently of the production four-way encoder.
+    for (0..1024) |i| {
+        const x: u32 = @intCast((i * 997 + 3328) % 3329);
+        const weights = [_]u64{ 1, 3329, 3329 * 3329, 3329 * 3329 * 3329 };
+        draws.samples[i / 4] += x * weights[i % 4];
+        if (i < 768) {
+            std.mem.writePackedInt(u10, expected[0..960], i * 10, @intCast(referenceCompression(x, 1024)), .little);
+        } else {
+            std.mem.writePackedInt(u4, expected[960..], (i - 768) * 4, @intCast(referenceCompression(x, 16)), .little);
+        }
+    }
+
+    var actual: [1088]u8 = undefined;
+    for (&actual, expected) |*byte, value| byte.* = ~value;
+    fillMlKem768Ciphertext(&actual, &draws);
+    try std.testing.expectEqual(draws.samples.len, draws.used);
+    try std.testing.expectEqualSlices(u8, &expected, &actual);
 }
 
 fn countWideBins(ct: *const [1088]u8, sizes: *const [1024]u8) usize {
@@ -1435,7 +1503,7 @@ test "hybrid ServerHello coefficient distribution agrees with ML-KEM-768 on both
     var scratch: [pq_server_hello_len]u8 = undefined;
     var hits: [4]usize = @splat(0);
     var previous: [1088]u8 = undefined;
-    var nibbles: [16]usize = @splat(0);
+    var nibbles: [2][16]usize = @splat(@splat(0));
     var prng = std.Random.DefaultPrng.init(42);
     for (0..32) |i| {
         const seed: [K.encaps_seed_length]u8 = @splat(@intCast(i));
@@ -1455,8 +1523,8 @@ test "hybrid ServerHello coefficient distribution agrees with ML-KEM-768 on both
             if (i != 0 or path != 0) try std.testing.expect(!std.mem.eql(u8, &previous, ct));
             previous = ct.*;
             for (ct[960..]) |byte| {
-                nibbles[byte & 15] += 1;
-                nibbles[byte >> 4] += 1;
+                nibbles[path][byte & 15] += 1;
+                nibbles[path][byte >> 4] += 1;
             }
         }
     }
@@ -1465,7 +1533,14 @@ test "hybrid ServerHello coefficient distribution agrees with ML-KEM-768 on both
     for ([_]usize{ hits[0], hits[2], hits[3] }) |count| {
         try std.testing.expect(count >= 6900 and count <= 8300);
     }
-    for (nibbles) |count| try std.testing.expect(count >= 700 and count <= 1350);
+    // 8192 nibbles per path (mean 512..515, sigma ~22). Catch gross bias
+    // independently. The exhaustive test above resolves the one-input skew.
+    for (nibbles[0], nibbles[1]) |into_count, owned_count| {
+        try std.testing.expect(into_count >= 320 and into_count <= 704);
+        try std.testing.expect(owned_count >= 320 and owned_count <= 704);
+        const total = into_count + owned_count;
+        try std.testing.expect(total >= 700 and total <= 1350);
+    }
 }
 
 test "ServerHello into builders preserve allocated wire invariants at every cert size" {
