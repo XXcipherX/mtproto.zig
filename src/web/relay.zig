@@ -2104,7 +2104,9 @@ pub const Relay = struct {
     fn sendProxyHeader(self: *Relay, stream: *Stream, session: *Session) void {
         const conn = stream.conn orelse return;
         var buf: [64]u8 = undefined;
-        const header = proxy_protocol.buildV2(&buf, session.client_addr, self.opts.backend);
+        // Freeze the first dialed peer from this stream's DNS snapshot with
+        // the queued preamble. Only the source is authoritative on retry.
+        const header = proxy_protocol.buildV2(&buf, session.client_addr, conn.peer);
         const before = conn.out.total_len;
         _ = self.writePair(conn, header, "") catch |err| {
             self.closeConnError(conn, "proxy header write failed", err);
@@ -3711,6 +3713,25 @@ fn parseBackendHeader(header: []const u8) !@import("../proxy/web_support.zig").P
     const backend = @import("../proxy/web_support.zig");
     for (0..header.len) |end| try std.testing.expect(backend.parseProxyV2(header[0..end]) == .incomplete);
     return backend.parseProxyV2(header);
+}
+
+test "queued PROXY destination follows the stream peer after DNS refresh" {
+    const allocator = std.testing.allocator;
+    var relay = testRelay(allocator, 1024 * 1024);
+    relay.opts.backend = net_helpers.ip4(.{ 192, 0, 2, 1 }, 443);
+    const peer = net_helpers.ip4(.{ 192, 0, 2, 2 }, 443);
+    var conn = Conn{ .fd = -1, .kind = .backend, .peer = peer, .connecting = true, .out = .{ .allocator = allocator } };
+    defer conn.out.deinit();
+    var carrier = Conn{ .fd = -1, .kind = .websocket, .peer = peer, .out = .{ .allocator = allocator } };
+    var session = Session{ .conn = &carrier, .user = "test", .client_addr = net_helpers.ip4(.{ 203, 0, 113, 7 }, 1234) };
+    var stream = Stream{ .id = 1, .session = &session, .conn = &conn };
+    relay.sendProxyHeader(&stream, &session);
+    var parts: [1]posix.iovec_const = undefined;
+    try std.testing.expectEqual(@as(usize, 1), conn.out.prepareIovecs(&parts));
+    const header = parts[0].base[0..parts[0].len];
+    try std.testing.expectEqual(@as(usize, 28), header.len);
+    try std.testing.expectEqualSlices(u8, &peer.ip4.bytes, header[20..24]);
+    try std.testing.expectEqual(header.len, stream.grant_debt);
 }
 
 test "proxy v2 header round-trips through the proxy's own parser" {
