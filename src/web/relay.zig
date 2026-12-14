@@ -444,6 +444,14 @@ test "backend queue accommodates the granted window and PROXY header" {
 
 // ── the relay ─────────────────────────────────────────────────────────────────
 
+pub fn signalMask() posix.sigset_t {
+    var mask = posix.sigemptyset();
+    posix.sigaddset(&mask, .TERM);
+    posix.sigaddset(&mask, .INT);
+    posix.sigaddset(&mask, .HUP);
+    return mask;
+}
+
 pub const Relay = struct {
     allocator: std.mem.Allocator,
     /// Borrowed from main; the DNS refresh thread is joined by deinit.
@@ -463,7 +471,6 @@ pub const Relay = struct {
     fail_next_add_fd_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     listen_fd: posix.fd_t,
     signal_fd: posix.fd_t,
-    old_sigmask: posix.sigset_t,
 
     conns: std.AutoHashMapUnmanaged(posix.fd_t, *Conn) = .empty,
     pending_close: std.ArrayList(posix.fd_t) = .empty,
@@ -511,13 +518,7 @@ pub const Relay = struct {
         const listen_fd = try listen(opts.listen_host, opts.listen_port);
         errdefer closeFd(listen_fd);
 
-        var mask = posix.sigemptyset();
-        posix.sigaddset(&mask, .TERM);
-        posix.sigaddset(&mask, .INT);
-        posix.sigaddset(&mask, .HUP);
-        var old_sigmask: posix.sigset_t = undefined;
-        posix.sigprocmask(posix.SIG.BLOCK, &mask, &old_sigmask);
-        errdefer posix.sigprocmask(posix.SIG.SETMASK, &old_sigmask, null);
+        const mask = signalMask();
         const signal_fd = try posix.signalfd(-1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
         errdefer closeFd(signal_fd);
         const cache = try dns_cache.Cache.create(allocator, io);
@@ -545,7 +546,6 @@ pub const Relay = struct {
             .epoll_fd = epoll_fd,
             .listen_fd = listen_fd,
             .signal_fd = signal_fd,
-            .old_sigmask = old_sigmask,
         };
     }
 
@@ -576,7 +576,6 @@ pub const Relay = struct {
         self.batch_fds.deinit(self.allocator);
         self.tick_scratch.deinit(self.allocator);
         closeFd(self.signal_fd);
-        posix.sigprocmask(posix.SIG.SETMASK, &self.old_sigmask, null);
         closeFd(self.listen_fd);
         closeFd(self.epoll_fd);
         self.allocator.free(self.caps);
@@ -2377,7 +2376,6 @@ fn testRelay(allocator: std.mem.Allocator, limit: usize) Relay {
         .epoll_fd = -1,
         .listen_fd = -1,
         .signal_fd = -1,
-        .old_sigmask = undefined,
     };
 }
 
@@ -3544,7 +3542,6 @@ test "backend retry freezes candidates and preserves queued bytes while retiring
         .epoll_fd = try socket_utils.epollCreate(),
         .listen_fd = -1,
         .signal_fd = -1,
-        .old_sigmask = undefined,
     };
     // A queued byte owns a complete minimum-page block plus queue indices.
     relay.opts.max_buffer_bytes = 2 * message_queue.block_allocation_bytes;
@@ -3790,7 +3787,6 @@ test "a burst of tiny websocket frames compacts the carrier buffer once, not onc
         .epoll_fd = -1,
         .listen_fd = -1,
         .signal_fd = -1,
-        .old_sigmask = undefined,
     };
     defer relay.conns.deinit(allocator);
     var conn = Conn{

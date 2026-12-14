@@ -639,6 +639,11 @@ pub fn main(init: std.process.Init) !void {
 
     if (web_relay_mode) {
         if (show_secrets or print_links) return error.InvalidArguments;
+        // All relay threads, including the detached log writer, inherit this mask.
+        const mask = web_relay.signalMask();
+        var old_mask: std.posix.sigset_t = undefined;
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &mask, &old_mask);
+        defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &old_mask, null);
         try runtime_io.startDaemonLogging(null);
         defer runtime_io.stopDaemonLogging();
         cfg.emitWarnings();

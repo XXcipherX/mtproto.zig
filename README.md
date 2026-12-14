@@ -741,7 +741,8 @@ retain the last successful DNS answer, and provide up to 16 candidates per conne
 attempt. Literal addresses do not start a DNS worker. Failed backend connects preserve
 queued PROXY metadata and MTProto bytes until a candidate connects. The relay listener
 itself requires an IP literal. Changing access users or other relay settings requires
-restarting both proxy processes; SIGHUP reports that a restart is required.
+restarting both proxy processes. The WEB relay keeps serving sessions on SIGHUP
+and logs a restart reminder. SIGINT and SIGTERM stop its event loop.
 
 WEB metrics are available only by directly querying the loopback relay:
 

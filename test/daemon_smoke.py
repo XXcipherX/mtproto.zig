@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -231,6 +232,35 @@ def write_smoke_config(path: Path, port: int) -> None:
     )
 
 
+def verify_web_signals(binary: Path, config_path: Path, args: argparse.Namespace) -> None:
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    config_path.write_text(
+        f'[server]\nport = {args.port}\n[censorship]\ntls_domain = "{TLS_DOMAIN}"\n'
+        f'mask = true\nmask_port = 8443\n[access.users]\nsmoke = "{SECRET_HEX}"\n'
+        f'[web]\nenabled = true\ndomain = "web.example"\nlisten = "127.0.0.1"\n'
+        f'port = {port}\nmask_backend = "127.0.0.1:8444"\n',
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen([str(binary), "web-relay", str(config_path)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        with wait_for_port(proc, ["127.0.0.1"], port, args.startup_timeout_sec) as sock:
+            proc.send_signal(signal.SIGHUP)
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: web.example\r\nConnection: close\r\n\r\n")
+            if not recv_until(sock, 12, 2).startswith(b"HTTP/1.1 404"):
+                fail("WEB relay did not serve HTTP after SIGHUP", proc)
+        proc.terminate()
+        output, _ = proc.communicate(timeout=args.shutdown_timeout_sec)
+        if proc.returncode != 0 or "SIGHUP received" not in output or "web relay shutting down" not in output:
+            fail(f"unexpected WEB signal handling (exit {proc.returncode})")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2)
+
+
 def main() -> int:
     if not sys.platform.startswith("linux"):
         print("daemon smoke is Linux-only", file=sys.stderr)
@@ -289,6 +319,9 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=2)
+
+        if not args.launcher:
+            verify_web_signals(binary, config_path, args)
 
     print("daemon smoke passed")
     return 0

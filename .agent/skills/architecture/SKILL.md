@@ -323,7 +323,8 @@ Trust is fixed from the kernel-reported peer at `accept()`: only loopback plus e
 - Relay `/metrics` is restricted to direct loopback GET/HEAD requests with a loopback
   Host and without forwarding/Origin headers; never publish it through Caddy.
 - WEB capabilities/config are startup snapshots. Restart both processes for access
-  changes; relay SIGHUP only reports that a restart is required.
+  changes. Block the relay signalfd mask in main before starting the log writer
+  and DNS workers. SIGHUP only reports that a restart is required.
 - WEB credential lookup uses `credential_index.PrefixIndex`, a membership-only
   `HashMapUnmanaged(u64, usize)` with independently seeded SipHash-2-4 context. Its
   keys are the first 64 decoded credential bits, not eleven complete base64 symbols.
