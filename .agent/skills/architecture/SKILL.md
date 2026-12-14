@@ -273,7 +273,7 @@ Trust is fixed from the kernel-reported peer at `accept()`: only loopback plus e
 - Cache WEB epoll interests only after ADD or MOD succeeds. Propagate batch
   flush failures before reusing a session. Retry listener resume on its timer
   and propagate a failed pause to avoid a busy loop.
-- Deferred fd/Conn teardown capacity is reserved before publishing a connection,
+- Timer snapshot and deferred fd/Conn teardown capacity are reserved before publishing a connection,
   so OOM cannot cause an fd reuse or Conn free inside the current epoll batch.
   Sessions and stream maps are freed immediately: backend re-arm can close the
   carrier re-entrantly, so resume loops and their callers must check carrier liveness

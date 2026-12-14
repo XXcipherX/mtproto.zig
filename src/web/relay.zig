@@ -763,6 +763,8 @@ pub const Relay = struct {
         const capacity = self.conns.count() + self.pending_close.items.len + 1;
         try self.pending_close.ensureTotalCapacity(self.allocator, capacity);
         try self.pending_free.ensureTotalCapacity(self.allocator, capacity);
+        // A timer pass must see every live fd even when allocations start failing.
+        try self.tick_scratch.ensureTotalCapacity(self.allocator, self.conns.count() + 1);
         const conn = try self.allocator.create(Conn);
         errdefer self.allocator.destroy(conn);
         conn.* = .{
@@ -2286,7 +2288,7 @@ pub const Relay = struct {
             const conn = entry.value_ptr.*;
             self.reclaimIdleBuffers(conn, reclaim_all_idle);
             queued += conn.accounted_bytes;
-            self.tick_scratch.append(self.allocator, entry.key_ptr.*) catch break;
+            self.tick_scratch.appendAssumeCapacity(entry.key_ptr.*);
         }
         const was_throttled = self.throttled;
         self.throttled = queued >= throttle_at;
@@ -2995,6 +2997,33 @@ test "batch flush reserves retained queue growth before a partial write" {
     try std.testing.expectEqual(@as(usize, 1), conn.out.total_len);
 }
 
+test "admission reserves the timer snapshot before allocator exhaustion" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = failing.allocator();
+    var relay = testRelay(allocator, 1024 * 1024);
+    relay.epoll_fd = try socket_utils.epollCreate();
+    defer closeFd(relay.epoll_fd);
+    defer relay.conns.deinit(allocator);
+    defer relay.pending_close.deinit(allocator);
+    defer relay.pending_free.deinit(allocator);
+    defer relay.tick_scratch.deinit(allocator);
+    const fd = try listen("127.0.0.1", 0);
+    const conn = relay.createConn(fd, .http, net_helpers.ip4(.{ 127, 0, 0, 1 }, 0)) catch |err| {
+        closeFd(fd);
+        return err;
+    };
+    defer {
+        if (relay.alive(fd)) relay.closeConn(conn, "test cleanup");
+        relay.drainPendingCloses();
+    }
+    conn.deadline_ms = 42;
+    failing.fail_index = failing.alloc_index;
+    relay.tick(42);
+    try std.testing.expect(!relay.alive(fd));
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
 test "idle retained buffers are reclaimed so throttled window grants resume" {
     const allocator = std.testing.allocator;
     const limit = 512 * 1024;
@@ -3011,6 +3040,7 @@ test "idle retained buffers are reclaimed so throttled window grants resume" {
     try session.streams.put(allocator, stream.id, &stream);
     conn.session = &session;
     try relay.conns.put(allocator, conn.fd, &conn);
+    try relay.tick_scratch.ensureTotalCapacity(allocator, 1);
     try conn.msg.ensureTotalCapacityPrecise(allocator, 400 * 1024);
     relay.accountConn(&conn);
     relay.throttled = true;
@@ -3056,6 +3086,7 @@ test "carrier activity does not extend the HELLO deadline" {
     try relay.conns.ensureTotalCapacity(allocator, 1);
     try relay.pending_close.ensureTotalCapacity(allocator, 1);
     try relay.pending_free.ensureTotalCapacity(allocator, 1);
+    try relay.tick_scratch.ensureTotalCapacity(allocator, 1);
 
     const conn = try allocator.create(Conn);
     const deadline = 100 + session_hello_timeout_ms;
@@ -3744,6 +3775,7 @@ test "HTTP resumes a buffered request after a large response drains below its wa
     defer relay.conns.deinit(allocator);
     defer relay.pending_close.deinit(allocator);
     defer relay.pending_free.deinit(allocator);
+    defer relay.tick_scratch.deinit(allocator);
     const conn = try relay.createConn(fds[0], .http, net_helpers.ip4(.{ 127, 0, 0, 1 }, 0));
     conn_owned = true;
     relay.http_count = 1;
