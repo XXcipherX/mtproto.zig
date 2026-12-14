@@ -18,14 +18,23 @@ fn activeSecret(cfg: *const config.Config) ?[16]u8 {
     return user.value_ptr.*;
 }
 
-fn makeProbe(secret: [16]u8, initial: [64]u8, nonce: [16]u8, seconds: u64) Probe {
+fn messageId(unix_ns: i96) u64 {
+    const ns: u96 = @intCast(@max(0, unix_ns));
+    const seconds: u64 = @truncate(ns / std.time.ns_per_s);
+    const nanos: u64 = @intCast(ns % std.time.ns_per_s);
+    const fraction = ((nanos << 32) / std.time.ns_per_s) & ~@as(u64, 3);
+    // The probe sends one request. Client ids must have a nonzero, aligned low word.
+    return (seconds << 32) | @max(4, fraction);
+}
+
+fn makeProbe(secret: [16]u8, initial: [64]u8, nonce: [16]u8, unix_ns: i96) Probe {
     var clear: [108]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &clear);
     @memcpy(clear[0..64], &initial);
     @memset(clear[56..60], 0xdd);
     std.mem.writeInt(i16, clear[60..62], 2, .little);
     std.mem.writeInt(u32, clear[64..68], 40, .little);
-    std.mem.writeInt(u64, clear[76..84], seconds << 32, .little);
+    std.mem.writeInt(u64, clear[76..84], messageId(unix_ns), .little);
     std.mem.writeInt(u32, clear[84..88], 20, .little);
     std.mem.writeInt(u32, clear[88..92], 0xbe7e8ef1, .little); // req_pq_multi
     @memcpy(clear[92..108], &nonce);
@@ -79,7 +88,6 @@ pub fn render(allocator: std.mem.Allocator, io: std.Io, cfg: *const config.Confi
     defer std.crypto.secureZero(u8, &secret);
     var bridge_capability = capability.deriveForPaddedSecret(domain, base_path, secret);
     defer std.crypto.secureZero(u8, &bridge_capability);
-    const seconds: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toSeconds()));
     var initial: [64]u8 = undefined;
     try std.Io.randomSecure(io, &initial);
     defer std.crypto.secureZero(u8, &initial);
@@ -89,7 +97,7 @@ pub fn render(allocator: std.mem.Allocator, io: std.Io, cfg: *const config.Confi
     var nonce: [16]u8 = undefined;
     try std.Io.randomSecure(io, &nonce);
     defer std.crypto.secureZero(u8, &nonce);
-    var probe = makeProbe(secret, initial, nonce, seconds);
+    var probe = makeProbe(secret, initial, nonce, std.Io.Clock.real.now(io).toNanoseconds());
     defer std.crypto.secureZero(u8, &probe.request);
     defer std.crypto.secureZero(u8, &probe.response_key);
 
@@ -116,14 +124,23 @@ pub fn render(allocator: std.mem.Allocator, io: std.Io, cfg: *const config.Confi
     return allocator.dupe(u8, json.written());
 }
 
+test "probe message ids retain fractional seconds and client alignment" {
+    try std.testing.expectEqual(@as(u64, 0x100000004), messageId(1_000_000_000));
+    try std.testing.expectEqual(@as(u64, 0x180000000), messageId(1_500_000_000));
+    try std.testing.expectEqual(@as(u64, 0x1fffffff8), messageId(1_999_999_999));
+}
+
 test "req_pq wire bytes and response key match the upstream independent vector" {
     var initial: [64]u8 = undefined;
     for (&initial, 1..) |*byte, index| byte.* = @intCast(index);
     var nonce: [16]u8 = undefined;
     for (&nonce, 0..) |*byte, index| byte.* = @intCast(index);
-    const probe = makeProbe(@as([16]u8, @splat(0x11)), initial, nonce, 1700000000);
+    const probe = makeProbe(@as([16]u8, @splat(0x11)), initial, nonce, 1_700_000_000_500_000_000);
     var expected: [108]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected, "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738fa994dc688e58644f6df46d7a17f438b1168566826f172a3bc770868794270d81b763e816ec6381ef8f6dd717296ca1b91149ee9");
+    // The original CTR vector uses whole seconds. Adding 0.5 s flips just
+    // bit 31 of the little-endian message id at offset 76.
+    expected[79] ^= 0x80;
     try std.testing.expectEqualSlices(u8, &expected, &probe.request);
     var expected_response: [64]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected_response, "7726db6e707a15c5ae6d2554e0b12fd729bef3d40840f58506daf8b14517554aa3d2bd4d597514940bf80d7c66ad5e15452ecba27b1bfa58164ff2ca83022692");
