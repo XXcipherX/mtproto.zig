@@ -704,6 +704,7 @@ flushes and timer visits get a fresh budget per connection. Backend HUP is drain
 to EOF; while flow control blocks it, the fd is parked until WINDOW or carrier drain.
 If re-arming a backend also fails to notify the carrier, teardown stops that
 session's resume pass immediately.
+WebSocket Close frames with invalid status fields receive code 1002. Invalid UTF-8 in the close reason receives 1007.
 Every inbound relay message is validated completely before its first stream/window
 mutation; client control frames are restricted to HELLO before adoption and PONG after
 it, and 4096 deduplicated closed-stream tombstones make valid late DATA/WINDOW/CLOSE

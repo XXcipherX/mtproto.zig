@@ -51,7 +51,20 @@ pub const Opcode = enum(u4) {
 pub const close_normal: u16 = 1000;
 pub const close_protocol_error: u16 = 1002;
 pub const close_unsupported_data: u16 = 1003;
+pub const close_invalid_payload: u16 = 1007;
 pub const close_message_too_big: u16 = 1009;
+
+/// Interpret an unmasked Close payload after parseHeader checked the control frame.
+pub fn closeReplyCode(payload: []const u8) u16 {
+    if (payload.len == 0) return close_normal;
+    if (payload.len == 1) return close_protocol_error;
+    switch (std.mem.readInt(u16, payload[0..2], .big)) {
+        1000...1003, 1007...1014, 3000...4999 => {},
+        else => return close_protocol_error,
+    }
+    if (!std.unicode.utf8ValidateSlice(payload[2..])) return close_invalid_payload;
+    return close_normal;
+}
 
 /// Compute `Sec-WebSocket-Accept` for a client's `Sec-WebSocket-Key`.
 pub fn acceptKey(client_key: []const u8) [accept_len]u8 {
@@ -327,6 +340,22 @@ test "server headers use the shortest length form and never mask" {
     try std.testing.expectEqual(@as(u8, 127), big[1]);
     // continuation of a fragmented message
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x01 }, try writeHeader(&out, false, .continuation, 1));
+}
+
+test "Close validates wire status and UTF-8 before acknowledging" {
+    try std.testing.expectEqual(close_normal, closeReplyCode(""));
+    try std.testing.expectEqual(close_protocol_error, closeReplyCode("\x03"));
+    var code: [2]u8 = undefined;
+    for ([_]u16{ 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000 }) |status| {
+        std.mem.writeInt(u16, &code, status, .big);
+        try std.testing.expectEqual(close_protocol_error, closeReplyCode(&code));
+    }
+    for ([_]u16{ 1000, 1003, 1007, 1014, 3000, 4999 }) |status| {
+        std.mem.writeInt(u16, &code, status, .big);
+        try std.testing.expectEqual(close_normal, closeReplyCode(&code));
+    }
+    try std.testing.expectEqual(close_normal, closeReplyCode("\x03\xe8bye \xc3\xa9"));
+    try std.testing.expectEqual(close_invalid_payload, closeReplyCode("\x03\xe8\xc3"));
 }
 
 test "close frame carries the code" {

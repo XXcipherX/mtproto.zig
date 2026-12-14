@@ -1621,7 +1621,7 @@ pub const Relay = struct {
     fn handleWsFrame(self: *Relay, conn: *Conn, header: ws.Header, payload: []u8) void {
         switch (header.opcode) {
             .close => {
-                self.failCarrier(conn, ws.close_normal, "websocket close from client");
+                self.failCarrier(conn, ws.closeReplyCode(payload), "websocket close from client");
                 return;
             },
             .ping => {
