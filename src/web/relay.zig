@@ -3493,9 +3493,7 @@ fn listen(host: []const u8, port: u16) !posix.fd_t {
         log.err("Cannot bind WEB relay to {s}:{d}: {any}; check [web].host/port and other listeners", .{ host, port, err });
         return err;
     };
-    const fd = server.socket.handle;
-    socket_utils.setNonBlocking(fd);
-    return fd;
+    return server.socket.handle;
 }
 
 fn addressToSockaddr(addr: Address, storage: *posix.sockaddr.storage) posix.socklen_t {
@@ -3525,6 +3523,17 @@ fn addressToSockaddr(addr: Address, storage: *posix.sockaddr.storage) posix.sock
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
+
+test "WEB listener starts nonblocking and an empty accept queue yields" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const listener = try net_helpers.listen(net_helpers.ip4(.{ 127, 0, 0, 1 }, 0), 8, false);
+    const fd = listener.socket.handle;
+    defer closeFd(fd);
+    const flags = linux.fcntl(fd, posix.F.GETFL, 0);
+    try std.testing.expect(linux.errno(flags) == .SUCCESS);
+    try std.testing.expect(flags & (@as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK")) != 0);
+    try std.testing.expect(try socket_utils.acceptClient(fd) == null);
+}
 
 test "backend retry freezes candidates and preserves queued bytes while retiring stale fd" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;

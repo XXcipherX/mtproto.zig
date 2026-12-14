@@ -148,13 +148,6 @@ pub fn localSocketAddress(fd: posix.fd_t) !Address {
     }
 }
 
-pub fn setNonBlocking(fd: posix.fd_t) void {
-    var fl_flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
-    if (posix.errno(fl_flags) != .SUCCESS) return;
-    fl_flags |= @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK"));
-    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, fl_flags)) != .SUCCESS) return;
-}
-
 pub fn secondsToMs(sec: u32) i64 {
     return @as(i64, @intCast(sec)) * std.time.ms_per_s;
 }

@@ -268,6 +268,8 @@ Trust is fixed from the kernel-reported peer at `accept()`: only loopback plus e
   timer. WebSocket input compacts once per read pass and processing
   stops after CLOSE. Recently closed stream IDs use a fixed 4096-entry bounded circular
   history; duplicate IDs do not evict other tombstones.
+- Set SOCK_NONBLOCK on both the WEB listening socket and accept4. The accept
+  batch must yield as soon as the listener queue empties.
 - Deferred fd/Conn teardown capacity is reserved before publishing a connection,
   so OOM cannot cause an fd reuse or Conn free inside the current epoll batch.
   Sessions and stream maps are freed immediately: backend re-arm can close the

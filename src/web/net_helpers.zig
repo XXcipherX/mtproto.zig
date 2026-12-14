@@ -53,7 +53,7 @@ pub fn isIpv6(addr: Address) bool {
 pub fn listen(addr: Address, backlog: u31, reuse_port: bool) !std.Io.net.Server {
     const posix = std.posix;
     const family: u32 = if (isIpv6(addr)) posix.AF.INET6 else posix.AF.INET;
-    const rc = posix.system.socket(family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, posix.IPPROTO.TCP);
+    const rc = posix.system.socket(family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP);
     const fd: posix.fd_t = switch (posix.errno(rc)) {
         .SUCCESS => @intCast(rc),
         .AFNOSUPPORT => return error.AddressFamilyUnsupported,
