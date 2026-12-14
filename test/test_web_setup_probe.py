@@ -40,6 +40,29 @@ def receive_ws(sock):
     return bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
 
 
+class ReplyTests(unittest.TestCase):
+    nonce = b"n" * 16
+    prefix = struct.pack("<I", 0x05162463) + nonce
+    fields = prefix + b"s" * 16 + b"\x08abcdefgh\0\0\0"
+    vector = struct.pack("<IIQQ", 0x1CB5C415, 2, 123, 456)
+
+    def reply(self, body, padding=0):
+        return struct.pack("<QQI", 0, 1, len(body)) + body + b"\xff" * padding
+
+    def test_padded_intermediate_lengths(self):
+        for padding in range(16):
+            probe.validate_res_pq(self.reply(self.fields + self.vector, padding), self.nonce)
+        with self.assertRaises(probe.ProbeError):
+            probe.validate_res_pq(self.reply(self.fields + self.vector, 16), self.nonce)
+
+    def test_requires_complete_tl_fields_inside_declared_body(self):
+        for body in (self.prefix, self.fields, self.fields[:36] + b"\xfe" + self.fields[37:] + self.vector,
+                     self.fields + bytes(8), self.fields + self.vector[:-8],
+                     self.fields + self.vector + bytes(4), self.fields + bytes(4) + self.vector[4:]):
+            with self.subTest(length=len(body)), self.assertRaises(probe.ProbeError):
+                probe.validate_res_pq(self.reply(body, 12), self.nonce)
+
+
 class ProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

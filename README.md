@@ -772,7 +772,8 @@ frames; its effect on download pauses still requires measurement on the client.
 Re-running WEB setup preserves an existing WEB-only gate. Activating a new gate
 requires a certificate-verified end-to-end probe: authenticated bridge metadata,
 short-lived-token WSS, HELLO/WELCOME, a logical stream, and a real MTProto
-`req_pq`/`resPQ` with the probe nonce echoed by Telegram. The probe has one absolute
+`req_pq`/`resPQ` with a matching nonce and complete TL fields. The probe accepts
+0–15 bytes of padded-intermediate padding and has one absolute
 deadline, uses only Python's standard library, receives probe material over stdin,
 and never places a permanent secret or bearer URL in argv/logs. Production installers
 ensure Python 3 is present; no pip package is used. Setup validates Caddy before

@@ -192,6 +192,24 @@ def run(data, *, address=None, port=443, context=None, timeout=8):
                              previous_timer[1])
 
 
+def validate_res_pq(payload, nonce):
+    # Unencrypted MTProto envelope followed by the complete TL object.
+    if len(payload) < 68 or payload[:8] != b"\0" * 8:
+        raise ProbeError("invalid unencrypted MTProto reply")
+    end = 20 + struct.unpack_from("<I", payload, 16)[0]
+    if (not 0 <= len(payload) - end <= 15 or end < 68 or
+            payload[20:24] != struct.pack("<I", 0x05162463) or payload[24:40] != nonce):
+        raise ProbeError("backend did not return the expected res_pq")
+    # Skip server_nonce (16 bytes), then a short TL string containing pq.
+    size = payload[56]
+    vector = (57 + size + 3) & ~3
+    if not 1 <= size <= 8 or vector + 8 > end or any(payload[57 + size:vector]):
+        raise ProbeError("invalid res_pq integer")
+    tag, count = struct.unpack_from("<II", payload, vector)
+    if tag != 0x1CB5C415 or not count or vector + 8 + count * 8 != end:
+        raise ProbeError("invalid res_pq fingerprint vector")
+
+
 def run_until(data, address, port, context, deadline):
     domain = data["domain"]
     body = fetch_bridge(data, address, port, context, deadline)
@@ -254,11 +272,7 @@ def run_until(data, address, port, context, deadline):
                 raise ProbeError("invalid MTProto reply size")
             if len(plain) < length + 4:
                 continue
-            payload = plain[4:4 + length]
-            real_length = 20 + struct.unpack("<I", payload[16:20])[0]
-            if (payload[:8] != b"\0" * 8 or not 0 <= length - real_length <= 3 or
-                    payload[20:24] != struct.pack("<I", 0x05162463) or payload[24:40] != nonce):
-                raise ProbeError("backend did not return the expected res_pq")
+            validate_res_pq(plain[4:4 + length], nonce)
             try:
                 sock.settimeout(remaining(deadline))
                 send_ws(sock, frame(3, 1))
