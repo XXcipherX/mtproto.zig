@@ -5310,6 +5310,7 @@ test "FakeTLS refusals mask the complete original record" {
         .{ .len = storage.len, .cause = .oversized_client_hello },
         .{ .len = 256, .cause = .unsupported_key_share },
         .{ .len = 256, .cause = .unsupported_cipher },
+        .{ .len = 256, .cause = .web_only },
     }) |fixture| {
         const original = storage[0..fixture.len];
         @memset(original, 0);
@@ -5325,8 +5326,8 @@ test "FakeTLS refusals mask the complete original record" {
         std.mem.writeInt(u16, original[91..93], @intCast(hostname.len), .big);
         @memcpy(original[93..][0..hostname.len], hostname);
         var padding_pos: usize = 93 + hostname.len;
-        if (fixture.cause == .unsupported_cipher) {
-            std.mem.writeInt(u16, original[78..80], 0xc02f, .big);
+        if (fixture.cause == .unsupported_cipher or fixture.cause == .web_only) {
+            if (fixture.cause == .unsupported_cipher) std.mem.writeInt(u16, original[78..80], 0xc02f, .big);
             @memcpy(original[padding_pos..][0..10], &[_]u8{ 0, 0x33, 0, 38, 0, 36, 0, 0x1d, 0, 32 });
             @memset(original[padding_pos + 10 ..][0..32], 0x42);
             padding_pos += 42;
@@ -5339,6 +5340,21 @@ test "FakeTLS refusals mask the complete original record" {
         std.mem.writeInt(u32, &timestamp, @intCast(runtime_time.realtimeSeconds()), .little);
         for (timestamp, 0..) |byte, i| original[constants.tls_digest_pos + 28 + i] ^= byte;
         try std.testing.expectEqualStrings(hostname, tls.extractSni(original).?);
+        state.web_only = fixture.cause == .web_only;
+        if (state.web_only) {
+            // Prove this exact record would pass ordinary FakeTLS authentication.
+            var diagnostic: tls.TlsValidationDiagnostic = .{};
+            var valid = (try tls.validateTlsHandshakePrepared(
+                std.testing.allocator,
+                original,
+                state.user_secrets,
+                state.user_tls_hmacs,
+                false,
+                &diagnostic,
+            )) orelse return error.TestUnexpectedResult;
+            defer valid.wipe();
+            try std.testing.expectEqualStrings("alice", valid.user);
+        }
 
         const now_ms = runtime_time.monotonicMilli();
         var slot = ConnectionSlot{
