@@ -1210,6 +1210,10 @@ pub const Relay = struct {
     }
 
     fn serve(self: *Relay, conn: *Conn, request: *const http.Request) void {
+        if (!request.hasValidHostField()) {
+            self.respondStatus(conn, "400 Bad Request");
+            return;
+        }
         const keep = request.keepAlive();
         if (std.mem.eql(u8, request.path(), "/metrics") and metricsRequestAllowed(conn.peer, request)) {
             var metrics_buf: [2048]u8 = undefined;
@@ -3465,6 +3469,23 @@ test "metrics accepts direct loopback requests and rejects public or forwarded r
     try std.testing.expect(std.mem.find(u8, metrics, "mtproto_web_streams_refused_total 7\n") != null);
 }
 
+test "missing, empty or repeated HTTP/1.1 Host is rejected before routing" {
+    const allocator = std.testing.allocator;
+    var relay = testRelay(allocator, 1024 * 1024);
+    for ([_][]const u8{
+        "GET /metrics HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nhOSt: b\r\n\r\n",
+    }) |raw| {
+        var conn = Conn{ .fd = -1, .kind = .http, .peer = net_helpers.ip4(.{ 127, 0, 0, 1 }, 0), .out = .{ .allocator = allocator }, .connecting = true };
+        defer conn.out.deinit();
+        const request = try http.parse(raw);
+        relay.serve(&conn, &request);
+        try expectQueuedBodylessStatus(&conn, "400 Bad Request");
+        try std.testing.expect(conn.close_after_flush);
+    }
+}
+
 test "no public directory keeps unsupported methods on the bodyless 404 default" {
     const allocator = std.testing.allocator;
     var relay = testRelay(allocator, 1024 * 1024);
@@ -3758,7 +3779,7 @@ test "HTTP pipeline compacts once and keeps an incomplete head and close suffix"
     relay.processHttpBuffer(&conn);
     try std.testing.expectEqual(@as(usize, 0), conn.in.items.len);
     conn.want_in = false;
-    try relay.appendInput(&conn, "HEAD /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" ++ request, false);
+    try relay.appendInput(&conn, "HEAD /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n" ++ request, false);
     compactions_for_test = 0;
     relay.processHttpBuffer(&conn);
     try std.testing.expect(conn.close_after_flush);

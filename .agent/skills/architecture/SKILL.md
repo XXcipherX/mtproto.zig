@@ -310,6 +310,7 @@ Trust is fixed from the kernel-reported peer at `accept()`: only loopback plus e
   backend teardown without dereferencing a detached/freed stream. Durations may
   overlap and measure read constraints, not backend-data readiness. Do not change
   epoll interest for diagnostics or add these counters to normal-level `/metrics`.
+- Before routing, require one nonempty Host for HTTP/1.1 and reject repeated Host fields. Combine Connection options across lines. WebSocket requires HTTP/1.1 without a close option.
 - Caddy must proxy the whole WEB hostname to the relay rather than selecting
   carrier-looking paths before authentication. Strip its outer `Via` header, map relay
   failures to the common empty 404, and accept only the exact root or base-prefixed

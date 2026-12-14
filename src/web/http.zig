@@ -95,8 +95,15 @@ pub const Request = struct {
     /// `Connection: keep-alive, Upgrade` must match `Upgrade`, so a plain equality
     /// check on the whole value is not enough.
     pub fn headerHasToken(self: *const Request, name: []const u8, token: []const u8) bool {
-        const value = self.header(name) orelse return false;
-        return listHasToken(value, token);
+        for (self.headers()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, name) and listHasToken(h.value, token)) return true;
+        }
+        return false;
+    }
+
+    pub fn hasValidHostField(self: *const Request) bool {
+        const host = self.header("host") orelse return self.http_1_0;
+        return host.len != 0 and self.headerCount("host") == 1;
     }
 
     /// Path portion of the target (everything before `?`).
@@ -234,8 +241,8 @@ pub fn parse(buf: []const u8) ParseError!Request {
 /// key out of this predicate lets a valid short-lived token receive a truthful 400 for a
 /// missing or malformed key without exposing that distinction to unauthenticated traffic.
 fn hasWebSocketUpgradeEnvelope(req: *const Request) bool {
-    if (req.method != .get or req.has_body) return false;
-    if (req.headerCount("upgrade") != 1 or req.headerCount("connection") != 1) return false;
+    if (req.method != .get or req.has_body or req.http_1_0 or !req.hasValidHostField()) return false;
+    if (req.headerCount("upgrade") != 1 or req.headerHasToken("connection", "close")) return false;
     if (req.headerCount("sec-websocket-version") != 1) return false;
     if (!req.headerHasToken("upgrade", "websocket")) return false;
     if (!req.headerHasToken("connection", "upgrade")) return false;
@@ -389,6 +396,16 @@ test "connection close is honoured, and HTTP/1.0 defaults to close" {
     try std.testing.expect(!old.keepAlive());
     const old_keep = try parse("GET / HTTP/1.0\r\nHost: h\r\nConnection: keep-alive\r\n\r\n");
     try std.testing.expect(old_keep.keepAlive());
+}
+
+test "WebSocket requires HTTP/1.1 and honors every Connection field" {
+    const tail = "Host: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    const old = try parse("GET / HTTP/1.0\r\n" ++ tail);
+    const split = try parse("GET / HTTP/1.1\r\nConnection: keep-alive\r\n" ++ tail);
+    const closed = try parse("GET / HTTP/1.1\r\nConnection: close\r\n" ++ tail);
+    try std.testing.expect(!isWebSocketUpgrade(&old));
+    try std.testing.expect(isWebSocketUpgrade(&split));
+    try std.testing.expect(!isWebSocketUpgrade(&closed));
 }
 
 test "too many headers is refused" {

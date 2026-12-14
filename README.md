@@ -606,6 +606,8 @@ Telegram WEB client ─▶ mtproto-proxy :443 ─▶ Caddy :8444
 
 The deployment uses the existing `mtproto-mask-caddy` instance only. Caddy's built-in PROXY-protocol listener wrapper preserves the real browser address across the proxy-to-Caddy hop; the relay then prefixes every backend MTProto stream with PROXY v2. No additional public port is opened: Caddy `8444` and relay `8081` remain local. Both local Caddy TLS listeners are restricted to HTTP/1.1 and HTTP/2 so responses do not advertise unreachable public HTTP/3 endpoints on UDP `8443` or `8444`. Host SYN pacing, NFQUEUE desync, and optional TCPMSS rules explicitly exclude loopback, so internal WEB streams never consume external-client limits or DPI processing.
 
+The relay requires a single nonempty `Host` for HTTP/1.1. A `close` option on any `Connection` line disables reuse and WebSocket upgrade.
+
 Without `[web].public_dir`, an ordinary request to the WEB hostname receives the same bodyless `404` as the MTProto masking hostname. An optional operator-owned public directory is loaded once at relay startup and served as exact static routes with MIME types and ETags; dotfiles, symlinks and traversal forms are excluded and file/count/total-size limits are enforced. The path is resolved in the relay process's filesystem namespace and must be readable at startup (mount it into the relay container when using a custom Docker site). Caddy forwards the whole WEB hostname to one relay handler and removes its reverse-proxy `Via` header; it never selects a backend merely because an unauthenticated URL resembles a carrier route.
 The relay pauses pipelined HTTP requests while a large response is queued and
 resumes them in order as the response drains.
