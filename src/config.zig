@@ -92,6 +92,8 @@ fn isValidHttpToken(value: []const u8) bool {
 pub const Config = struct {
     pub const ValidationError = error{
         EmptyUsers,
+        DuplicateUserSecret,
+        OutOfMemory,
         InvalidTlsDomain,
         InvalidPublicAddress,
         InvalidMiddleProxyNatIp,
@@ -343,6 +345,8 @@ pub const Config = struct {
     pub fn validationErrorMessage(err: ValidationError) []const u8 {
         return switch (err) {
             error.EmptyUsers => "[access.users] must contain at least one valid 32-hex user secret",
+            error.DuplicateUserSecret => "[access.users] requires a distinct secret for each user",
+            error.OutOfMemory => "insufficient memory to validate configuration",
             error.InvalidTlsDomain => "censorship.tls_domain must be a valid fully-qualified ASCII hostname",
             error.InvalidPublicAddress => "server.public_ip must be a valid IP literal or hostname",
             error.InvalidMiddleProxyNatIp => "server.middle_proxy_nat_ip must be an IPv4 literal",
@@ -371,6 +375,15 @@ pub const Config = struct {
     pub fn validate(self: *const Config) ValidationError!void {
         if (self.workers > max_workers) return error.InvalidWorkers;
         if (self.users.count() == 0) return error.EmptyUsers;
+        if (self.users.count() > 1) {
+            // Borrow the final decoded values after same-name overrides.
+            var seen = std.StringHashMap(void).init(self.users.allocator);
+            defer seen.deinit();
+            var values = self.users.valueIterator();
+            while (values.next()) |secret| {
+                if ((try seen.getOrPut(secret)).found_existing) return error.DuplicateUserSecret;
+            }
+        }
         if (!isValidDomain(self.tls_domain)) return error.InvalidTlsDomain;
 
         if (self.public_ip) |value| {
@@ -2006,6 +2019,26 @@ test "config validation accepts ordinary and WEB deployments" {
     web.web.host = null;
     web.web.host = try std.testing.allocator.dupe(u8, "localhost");
     try std.testing.expectError(error.InvalidWebListenHost, web.validate());
+}
+
+test "validation requires distinct decoded secrets after same-name overrides" {
+    try expectValidationError(error.DuplicateUserSecret,
+        \\[access.users]
+        \\alice = "00112233445566778899aabbccddeeff"
+        \\bob = "00112233445566778899AABBCCDDEEFF"
+        \\[access.direct_users]
+        \\bob = true
+    );
+    var cfg = try Config.parse(std.testing.allocator,
+        \\[censorship]
+        \\tls_domain = "proxy.example.com"
+        \\[access.users]
+        \\alice = "00112233445566778899aabbccddeeff"
+        \\bob = "00112233445566778899AABBCCDDEEFF"
+        \\bob = "ffeeddccbbaa99887766554433221100"
+    );
+    defer cfg.deinit(std.testing.allocator);
+    try cfg.validate();
 }
 
 test "config validation rejects unusable core settings" {
