@@ -126,7 +126,14 @@ const bridge_script_body =
     \\ reconcileSocketQueue();
     \\ if(!adopted){
     \\  if(frames.length!==1||frames[0].type!==17||frames[0].id!==0||frames[0].size!==0){fail();return}
-    \\  adopted=true;clearReplay();
+    \\  adopted=true;
+    \\  if(pumpTimer){clearTimeout(pumpTimer);pumpTimer=0}
+    \\  // Drop only the prefix sent on this socket. Move the unsent suffix
+    \\  // into the adopted queue in order before delivering WELCOME.
+    \\  for(var i=sendIndex;i<replay.length;i++){
+    \\   var pending=replay[i];replay[i]=null;send(pending);if(dead)return;
+    \\  }
+    \\  clearReplay();
     \\ }
     \\ down+=value.byteLength;
     \\ try{
@@ -141,9 +148,10 @@ const bridge_script_body =
     \\ if(dead||adopted||!wsReady)return;
     \\ while(sendIndex<replay.length){
     \\  reconcileSocketQueue();
-    \\  if(replayItems+socketItems>=QUEUE_ITEMS){schedulePump();return}
-    \\  var value=replay[sendIndex],held=replayBytes+rawBuffered();
-    \\  if(value.byteLength>QUEUE_BYTES-held){schedulePump();return}
+    \\  var value=replay[sendIndex],room=QUEUE_BYTES-replayBytes;
+    \\  // A timer can release socket bytes, never the retained replay queue.
+    \\  if(replayItems>=QUEUE_ITEMS||value.byteLength>room){fail();return}
+    \\  if(replayItems+socketItems>=QUEUE_ITEMS||value.byteLength>room-rawBuffered()){schedulePump();return}
     \\  try{ws.send(value)}catch(e){fail();return}
     \\  recordSocketMessage(value.byteLength);up+=value.byteLength;sendIndex++;
     \\ }
@@ -165,7 +173,7 @@ const bridge_script_body =
     \\ var socket;
     \\ try{socket=new WebSocket("wss://"+location.host+WS_PATH,"tproxy-v1."+TOKEN)}catch(e){fail();return}
     \\ ws=socket;socket.binaryType="arraybuffer";
-    \\ socket.onopen=function(){if(ws!==socket||dead)return;wsReady=true;sendIndex=0;pump();status("connected")};
+    \\ socket.onopen=function(){if(ws!==socket||dead)return;wsReady=true;sendIndex=0;pump();if(!dead)status("connected")};
     \\ socket.onmessage=function(event){if(ws!==socket||dead)return;var value;try{value=event.data}catch(e){fail();return}if(!(value instanceof ArrayBuffer)||!value.byteLength){fail();return}deliver(value)};
     \\ socket.onerror=function(){};
     \\ socket.onclose=function(){

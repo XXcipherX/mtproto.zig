@@ -270,7 +270,9 @@ Trust is fixed from the kernel-reported peer at `accept()`: only loopback plus e
   history. Duplicate IDs do not evict other tombstones. An evicted ID is no
   longer tracked, so clients must avoid ID reuse throughout the session.
 - Before WELCOME the bridge retries at most twice and sends each queued HELLO
-  once per open socket. Once adopted, loss of the socket ends the bridge.
+  once per open socket. Retry a queued send only when draining the socket can
+  free enough budget. On WELCOME retire the replay timer and transfer unsent
+  messages in order. Once adopted, loss of the socket ends the bridge.
 - Set SOCK_NONBLOCK on both the WEB listening socket and accept4. The accept
   batch must yield as soon as the listener queue empties.
 - Cache WEB epoll interests only after ADD or MOD succeeds. Propagate batch

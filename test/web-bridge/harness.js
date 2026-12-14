@@ -438,6 +438,32 @@ cases['drained adopted socket has no lifetime message cap'] = (t) => {
   t.ok(!p.controls().some(c => c.state === 'failed'), 'normal lifetime traffic never exhausts item budget');
 };
 
+cases['pre-adoption replay cannot wait forever for its own capacity'] = (t) => {
+  for (const [count, size] of [[16384, 8], [32, 1024 * 1024]]) {
+    const p = boot({ native: true });
+    const item = new ArrayBuffer(size);
+    for (let i = 0; i < count; i++) p.bridge.onmessage({ data: item });
+    p.sockets[0].open();
+    t.eq(p.sockets[0].readyState, 3, 'permanent replay pressure ends the attempt');
+    t.eq(p.timers.length, 0, 'no busy retry timer');
+    t.eq(p.controls().at(-1).state, 'failed', 'failure remains the final status');
+  }
+};
+
+cases['WELCOME preserves the unsent suffix under temporary socket pressure'] = (t) => {
+  const p = boot({ native: true, synchronousHello: true });
+  const item = new ArrayBuffer(8);
+  for (let i = 0; i < 16382; i++) p.bridge.onmessage({ data: item });
+  p.sockets[0].open();
+  t.eq(p.sockets[0].sent.length, 1, 'one free slot sent HELLO');
+  t.ok(p.sockets[0].sent[0].equals(HELLO), 'the first message is HELLO');
+  t.eq(p.timers.length, 1, 'temporary pressure schedules a drain check');
+  p.sockets[0].deliver(WELCOME);
+  t.eq(p.sockets[0].sent.length, 16383, 'each pending item was sent once');
+  t.ok(p.timers[0].cancelled, 'WELCOME retires the replay timer');
+  t.ok(p.binaries()[0].equals(WELCOME), 'WELCOME reaches the client');
+};
+
 cases['pre-adoption queue item count is capped'] = (t) => {
   const p = boot({ native: true });
   const tiny = new ArrayBuffer(8);

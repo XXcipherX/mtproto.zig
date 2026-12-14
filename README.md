@@ -713,7 +713,10 @@ races harmless while the ID remains in history. Clients must avoid reusing IDs
 even after eviction. A later frame in an accepted batch stays valid even if an
 earlier close evicts its tombstone. Before WELCOME the browser can open up to
 two replacement sockets, sending the queued HELLO once per open socket. After
-WELCOME the bridge never reconnects. The nonce-CSP bridge validates the entire
+WELCOME the bridge never reconnects. The browser shares a 32 MiB / 16,384-message
+budget between retained messages and WebSocket output. If even an empty socket
+cannot fit the next queued message, the bridge reports failure. WELCOME preserves
+any unsent suffix. The nonce-CSP bridge validates the entire
 downlink message before delivery. Native bridges receive existing batches in groups
 of at most 256 KiB at complete frame boundaries, without a batching timer; a larger
 single frame retains its 1 MiB payload limit. Small batches and standalone frames
