@@ -3659,6 +3659,12 @@ test "backend retry freezes candidates and preserves queued bytes while retiring
     try std.testing.expectError(error.BackendAddressesExhausted, Relay.dialCandidate(.{}, &empty_next));
 }
 
+fn parseBackendHeader(header: []const u8) !@import("../proxy/web_support.zig").ParseResult {
+    const backend = @import("../proxy/web_support.zig");
+    for (0..header.len) |end| try std.testing.expect(backend.parseProxyV2(header[0..end]) == .incomplete);
+    return backend.parseProxyV2(header);
+}
+
 test "proxy v2 header round-trips through the proxy's own parser" {
     var buf: [64]u8 = undefined;
     const client = net_helpers.ip4(.{ 203, 0, 113, 7 }, 51234);
@@ -3666,7 +3672,7 @@ test "proxy v2 header round-trips through the proxy's own parser" {
     const header = proxy_protocol.buildV2(&buf, client, backend);
     try std.testing.expectEqual(@as(usize, 28), header.len);
 
-    switch (proxy_protocol.parse(header)) {
+    switch (try parseBackendHeader(header)) {
         .ok => |res| {
             try std.testing.expectEqual(@as(usize, 28), res.consumed);
             const src = res.src.?;
@@ -3689,7 +3695,7 @@ test "an ipv4-mapped client is reported as ipv4" {
     const client = net_helpers.ip6(mapped, 4242, 0, 0);
     const header = proxy_protocol.buildV2(&buf, client, net_helpers.ip4(.{ 127, 0, 0, 1 }, 443));
     try std.testing.expectEqual(@as(u8, 0x11), header[13]);
-    switch (proxy_protocol.parse(header)) {
+    switch (try parseBackendHeader(header)) {
         .ok => |res| try std.testing.expectEqualSlices(u8, &[_]u8{ 198, 51, 100, 9 }, &res.src.?.ip4.bytes),
         else => return error.TestUnexpectedResult,
     }
@@ -3704,7 +3710,7 @@ test "an ipv6 client survives an ipv4 backend" {
     const header = proxy_protocol.buildV2(&buf, net_helpers.ip6(v6, 1234, 0, 0), net_helpers.ip4(.{ 127, 0, 0, 1 }, 443));
     try std.testing.expectEqual(@as(usize, 52), header.len);
     try std.testing.expectEqual(@as(u8, 0x21), header[13]);
-    switch (proxy_protocol.parse(header)) {
+    switch (try parseBackendHeader(header)) {
         .ok => |res| try std.testing.expectEqualSlices(u8, &v6, &res.src.?.ip6.bytes),
         else => return error.TestUnexpectedResult,
     }
@@ -3714,7 +3720,7 @@ test "an unknown client becomes a LOCAL header the proxy tolerates" {
     var buf: [64]u8 = undefined;
     const header = proxy_protocol.buildV2(&buf, null, net_helpers.ip4(.{ 127, 0, 0, 1 }, 443));
     try std.testing.expectEqual(@as(usize, 16), header.len);
-    switch (proxy_protocol.parse(header)) {
+    switch (try parseBackendHeader(header)) {
         .ok => |res| try std.testing.expectEqual(@as(?Address, null), res.src),
         else => return error.TestUnexpectedResult,
     }

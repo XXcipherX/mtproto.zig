@@ -676,7 +676,7 @@ docker exec -it mtproto-proxy \
   --print-links
 ```
 
-WEB links use the same 16-byte `[access.users]` secret. Root links encode it as `dd<secret>`; base-path links wrap those complete 17 decoded bytes with the `0x70` marker described above. FakeTLS links keep their existing `ee<secret><hex-domain>` encoding. The public proxy still rejects direct-obfuscated traffic from untrusted Internet peers: only loopback and explicit `[web].relay_sources` may carry WEB streams into that path.
+WEB links use the same 16-byte `[access.users]` secret. Root links encode it as `dd<secret>`; base-path links wrap those complete 17 decoded bytes with the `0x70` marker described above. FakeTLS links keep their existing `ee<secret><hex-domain>` encoding. The public proxy still rejects direct-obfuscated traffic from untrusted Internet peers: only loopback and explicit `[web].relay_sources` may carry WEB streams into that path. A PROXY v2 header from a trusted relay selects `dd` directly. Connections without that header retain TLS detection.
 
 WEB relay hardening includes the semantic fixes from upstream PR #429. Backend queues accommodate
 the protocol's full 4 MiB receive window. Incoming WebSocket messages, including

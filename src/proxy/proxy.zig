@@ -2239,8 +2239,11 @@ const EventLoop = struct {
                             slot.subnet_hs_counted = true;
                         }
                         slot.web_prefix_pos = 0;
-                        slot.phase = .reading_tls_header;
-                        self.readTlsHeader(slot);
+                        // The trusted relay always sends dd after PROXY v2,
+                        // including LOCAL. Its random nonce can look like TLS.
+                        slot.client_transport = .direct_obfuscated;
+                        slot.phase = .reading_direct_obfuscated_handshake;
+                        self.readDirectObfuscatedHandshake(slot);
                         return;
                     },
                     .incomplete => {},
@@ -5367,6 +5370,33 @@ test "FakeTLS size and key-share refusals mask the complete original record" {
         }
         try std.testing.expectEqualSlices(u8, original, received);
     }
+}
+
+test "trusted WEB prefix commits to dd even for a TLS-shaped partial nonce" {
+    const client = try relayDrainTestSocketPair();
+    defer closeFd(client[0]);
+    defer closeFd(client[1]);
+    const loop = try std.testing.allocator.create(EventLoop);
+    defer std.testing.allocator.destroy(loop);
+    var slot = ConnectionSlot{
+        .phase = .reading_web_prefix,
+        .trusted_peer = true,
+        .hs_counted = true,
+        .client_fd = client[0],
+    };
+    var buf: [64]u8 = undefined;
+    const header = @import("../web/proxy_protocol.zig").buildV2(&buf, null, net.ip4(.{ 127, 0, 0, 1 }, 443));
+    const prefix = [_]u8{ 0x16, 3, 3, 1, 0x20 };
+    try std.testing.expect(tls.isTlsHandshake(&prefix));
+    try std.testing.expectEqual(@as(usize, 7), try writeFd(client[1], header[0..7]));
+    loop.readWebPrefix(&slot);
+    try std.testing.expect(slot.phase == .reading_web_prefix);
+    try std.testing.expectEqual(header.len - 7, try writeFd(client[1], header[7..]));
+    try std.testing.expectEqual(prefix.len, try writeFd(client[1], &prefix));
+    loop.readWebPrefix(&slot);
+    try std.testing.expect(slot.phase == .reading_direct_obfuscated_handshake);
+    try std.testing.expect(slot.client_transport == .direct_obfuscated);
+    try std.testing.expectEqualSlices(u8, &prefix, slot.handshake_buf[0..slot.handshake_pos]);
 }
 
 test "WEB SNI routing forwards original fragmented TLS records after a partially read continuation" {
