@@ -2469,6 +2469,7 @@ const EventLoop = struct {
                 .malformed_client_hello => .malformed_client_hello,
                 .invalid_session_id => .invalid_session_id,
                 .unsupported_key_share => .unsupported_key_share,
+                .unsupported_cipher => .unsupported_cipher,
                 .secret_mismatch => .secret_mismatch,
                 .timestamp_skew => .timestamp_skew,
             };
@@ -5267,7 +5268,7 @@ test "unsplit ServerHello pending bytes survive worker scratch reuse" {
     }
 }
 
-test "FakeTLS size and key-share refusals mask the complete original record" {
+test "FakeTLS refusals mask the complete original record" {
     if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     const hostname = "example.org";
     var cfg = Config{
@@ -5308,6 +5309,7 @@ test "FakeTLS size and key-share refusals mask the complete original record" {
     for ([_]struct { len: usize, cause: MaskCause }{
         .{ .len = storage.len, .cause = .oversized_client_hello },
         .{ .len = 256, .cause = .unsupported_key_share },
+        .{ .len = 256, .cause = .unsupported_cipher },
     }) |fixture| {
         const original = storage[0..fixture.len];
         @memset(original, 0);
@@ -5322,7 +5324,13 @@ test "FakeTLS size and key-share refusals mask the complete original record" {
         std.mem.writeInt(u16, original[88..90], @intCast(3 + hostname.len), .big);
         std.mem.writeInt(u16, original[91..93], @intCast(hostname.len), .big);
         @memcpy(original[93..][0..hostname.len], hostname);
-        const padding_pos = 93 + hostname.len;
+        var padding_pos: usize = 93 + hostname.len;
+        if (fixture.cause == .unsupported_cipher) {
+            std.mem.writeInt(u16, original[78..80], 0xc02f, .big);
+            @memcpy(original[padding_pos..][0..10], &[_]u8{ 0, 0x33, 0, 38, 0, 36, 0, 0x1d, 0, 32 });
+            @memset(original[padding_pos + 10 ..][0..32], 0x42);
+            padding_pos += 42;
+        }
         std.mem.writeInt(u16, original[padding_pos..][0..2], 0x0015, .big);
         std.mem.writeInt(u16, original[padding_pos + 2 ..][0..2], @intCast(original.len - padding_pos - 4), .big);
         const digest = crypto.sha256Hmac(&secret, original);

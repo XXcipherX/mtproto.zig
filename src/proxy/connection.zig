@@ -56,6 +56,7 @@ pub const MaskCause = enum {
     web_only,
     invalid_session_id,
     unsupported_key_share,
+    unsupported_cipher,
     secret_mismatch,
     timestamp_skew,
     replay,

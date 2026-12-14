@@ -54,6 +54,7 @@ pub const TlsValidationFailure = enum {
     malformed_client_hello,
     invalid_session_id,
     unsupported_key_share,
+    unsupported_cipher,
     secret_mismatch,
     timestamp_skew,
 };
@@ -272,6 +273,10 @@ fn validateTlsHandshakeImpl(
         diagnostic.failure = .unsupported_key_share;
         return null;
     };
+    if (parsed.first_tls13_cipher == null) {
+        diagnostic.failure = .unsupported_cipher;
+        return null;
+    }
     var digest: [constants.tls_digest_len]u8 = parsed.digest[0..constants.tls_digest_len].*;
     defer std.crypto.secureZero(u8, &digest);
 
@@ -1160,6 +1165,21 @@ test "FakeTLS authentication bounds input without lowering the TLS parser limit"
     var diagnostic: TlsValidationDiagnostic = .{};
     try std.testing.expect(try validateTlsHandshakeDetailed(std.testing.allocator, &storage, &.{}, false, &diagnostic) == null);
     try std.testing.expectEqual(TlsValidationFailure.oversized_client_hello, diagnostic.failure);
+}
+
+test "both FakeTLS templates require an offered supported cipher" {
+    const secrets = [_]UserSecret{.{ .name = "alice", .secret = @splat(0x1a) }};
+    var storage: [1600]u8 = undefined;
+    for ([_]bool{ false, true }) |pq| {
+        const hello = buildSizedTestClientHello(&storage, pq, !pq, &secrets[0].secret);
+        std.mem.writeInt(u16, hello[78..80], 0xc02f, .big);
+        @memset(hello[constants.tls_digest_pos..][0..32], 0);
+        const digest = crypto.sha256Hmac(&secrets[0].secret, hello);
+        @memcpy(hello[constants.tls_digest_pos..][0..32], &digest);
+        var diagnostic: TlsValidationDiagnostic = .{};
+        try std.testing.expect(try validateTlsHandshakeDetailed(std.testing.allocator, hello, &secrets, true, &diagnostic) == null);
+        try std.testing.expectEqual(TlsValidationFailure.unsupported_cipher, diagnostic.failure);
+    }
 }
 
 test "FakeTLS requires a supported share and returns PQ priority and cipher from validation" {
