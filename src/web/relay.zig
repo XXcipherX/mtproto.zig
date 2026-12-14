@@ -469,6 +469,7 @@ pub const Relay = struct {
     epoll_fd: posix.fd_t,
     /// Exercise re-arm failure without issuing an invalid syscall in tests.
     fail_next_add_fd_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    fail_next_mod_fd_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     listen_fd: posix.fd_t,
     signal_fd: posix.fd_t,
 
@@ -624,7 +625,7 @@ pub const Relay = struct {
                     continue;
                 }
                 if (fd == self.listen_fd) {
-                    self.acceptNew();
+                    try self.acceptNew();
                     continue;
                 }
                 const conn = self.conns.get(fd) orelse continue;
@@ -665,12 +666,21 @@ pub const Relay = struct {
         }
     }
 
-    fn modFd(self: *Relay, fd: posix.fd_t, want_in: bool, want_out: bool) void {
+    fn modFd(self: *Relay, fd: posix.fd_t, want_in: bool, want_out: bool) !void {
+        if (builtin.is_test) {
+            if (self.fail_next_mod_fd_for_test) {
+                self.fail_next_mod_fd_for_test = false;
+                return error.SystemResources;
+            }
+            // In-memory queue fixtures have no kernel interest set.
+            if (self.epoll_fd < 0 or fd < 0) return;
+        }
         var flags: u32 = linux.EPOLL.ERR | linux.EPOLL.HUP;
         if (want_in) flags |= linux.EPOLL.IN | linux.EPOLL.RDHUP;
         if (want_out) flags |= linux.EPOLL.OUT;
         var ev = linux.epoll_event{ .events = flags, .data = .{ .fd = fd } };
-        _ = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, fd, &ev);
+        const rc = linux.epoll_ctl(self.epoll_fd, linux.EPOLL.CTL_MOD, fd, &ev);
+        if (linux.errno(rc) != .SUCCESS) return posix.unexpectedErrno(linux.errno(rc));
     }
 
     fn delFd(self: *Relay, fd: posix.fd_t) void {
@@ -700,7 +710,7 @@ pub const Relay = struct {
 
     // ── accept ────────────────────────────────────────────────────────────────
 
-    fn acceptNew(self: *Relay) void {
+    fn acceptNew(self: *Relay) !void {
         var accepted: usize = 0;
         while (accepted < accept_batch_limit) : (accepted += 1) {
             const result = socket_utils.acceptClient(self.listen_fd) catch |err| switch (err) {
@@ -710,7 +720,7 @@ pub const Relay = struct {
                     // at 100% CPU, so disarm the listener and come back on a timer — the
                     // same pause the data plane applies for the same reason.
                     log.warn("accept failed ({any}); pausing accepts for {d}ms", .{ err, accept_backoff_ms });
-                    self.modFd(self.listen_fd, false, false);
+                    try self.modFd(self.listen_fd, false, false);
                     self.accept_resume_ms = nowMs() + accept_backoff_ms;
                     return;
                 },
@@ -890,7 +900,8 @@ pub const Relay = struct {
         _ = try self.writePair(conn, framing, conn.batch.items);
         conn.batch.clearRetainingCapacity();
         conn.batch_frames = 0;
-        self.syncConn(conn);
+        // Let the caller tear down the carrier before appending another frame.
+        try self.updateInterests(conn, !conn.close_after_flush, !conn.out.isEmpty());
     }
 
     fn flushBatches(self: *Relay) void {
@@ -968,6 +979,12 @@ pub const Relay = struct {
 
     /// Recompute epoll interest, writing it out only when it changed.
     fn sync(self: *Relay, conn: *Conn, want_in: bool, want_out: bool) void {
+        self.updateInterests(conn, want_in, want_out) catch |err| {
+            self.closeConnError(conn, "epoll interest update failed", err);
+        };
+    }
+
+    fn updateInterests(self: *Relay, conn: *Conn, want_in: bool, want_out: bool) !void {
         // HUP is unmaskable. Park an undrained backend while flow control blocks
         // reads, then re-add it when WINDOW or a carrier drain permits progress.
         if (conn.backend_hup and !want_in and !want_out) {
@@ -978,19 +995,16 @@ pub const Relay = struct {
             return;
         }
         if (conn.hup_parked) {
-            self.addFd(conn.fd, want_in, want_out) catch {
-                self.closeConn(conn, "backend re-arm failed");
-                return;
-            };
+            try self.addFd(conn.fd, want_in, want_out);
             conn.hup_parked = false;
             conn.want_in = want_in;
             conn.want_out = want_out;
             return;
         }
         if (conn.want_in == want_in and conn.want_out == want_out) return;
+        try self.modFd(conn.fd, want_in, want_out);
         conn.want_in = want_in;
         conn.want_out = want_out;
-        self.modFd(conn.fd, want_in, want_out);
     }
 
     fn backendReadState(self: *const Relay, conn: *const Conn) BackendReadState {
@@ -2251,9 +2265,13 @@ pub const Relay = struct {
 
     fn tick(self: *Relay, now: i64) void {
         if (self.accept_resume_ms != 0 and now >= self.accept_resume_ms) {
-            self.accept_resume_ms = 0;
-            self.modFd(self.listen_fd, true, false);
-            log.info("resuming accepts", .{});
+            if (self.modFd(self.listen_fd, true, false)) {
+                self.accept_resume_ms = 0;
+                log.info("resuming accepts", .{});
+            } else |err| {
+                self.accept_resume_ms = now + accept_backoff_ms;
+                log.warn("cannot resume accepts: {any}, retrying", .{err});
+            }
         }
 
         // Snapshot the fds first: anything below can close a connection (a failed
@@ -2450,6 +2468,21 @@ test "backend read eligibility keeps WINDOW carrier and global pressure distinct
         try std.testing.expectEqual(@as(u32, 0), backend.read_debug.window.episodes);
         try std.testing.expectEqual(@as(u32, 0), backend.read_debug.carrier.episodes);
     }
+}
+
+test "failed epoll MOD preserves interest state and reschedules listener recovery" {
+    var relay = testRelay(std.testing.allocator, 1024 * 1024);
+    defer relay.tick_scratch.deinit(relay.allocator);
+    var conn = Conn{ .fd = -1, .kind = .http, .peer = net_helpers.ip4(.{ 127, 0, 0, 1 }, 0), .out = .{ .allocator = relay.allocator } };
+    relay.fail_next_mod_fd_for_test = true;
+    try std.testing.expectError(error.SystemResources, relay.updateInterests(&conn, true, true));
+    try std.testing.expect(!conn.want_in and !conn.want_out);
+    relay.accept_resume_ms = 1;
+    relay.fail_next_mod_fd_for_test = true;
+    relay.tick(1);
+    try std.testing.expectEqual(1 + accept_backoff_ms, relay.accept_resume_ms);
+    relay.tick(relay.accept_resume_ms);
+    try std.testing.expectEqual(@as(i64, 0), relay.accept_resume_ms);
 }
 
 test "backend resume stops when re-arm and CLOSE allocation failures destroy the session" {

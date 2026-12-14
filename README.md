@@ -690,7 +690,9 @@ Outbound DATA/WINDOW frames share a 256 KiB grouping target with the native brid
 including frame headers; DATA payloads remain at most 64 KiB. Pending batches flush
 at the end of the current event-loop pass without waiting for more data or a timer.
 Input frames are consumed with one buffer compaction per pass.
-The WEB listener and accepted sockets are nonblocking from creation.
+The WEB listener and accepted sockets are nonblocking from creation. Failed epoll
+interest updates close the affected connection. A failed listener resume retries
+after the accept backoff.
 Each WEB dispatch shares a 256 KiB/64-operation I/O budget across reads and writes,
 including writes to other sockets and EINTR retries. Unsent bytes remain owned by
 queues; level-triggered readiness resumes work in the next pass. Deferred batch
