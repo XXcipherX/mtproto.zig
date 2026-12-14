@@ -708,9 +708,11 @@ WebSocket Close frames with invalid status fields receive code 1002. Invalid UTF
 Every inbound relay message is validated completely before its first stream/window
 mutation; client control frames are restricted to HELLO before adoption and PONG after
 it, and 4096 deduplicated closed-stream tombstones make valid late DATA/WINDOW/CLOSE
-races harmless without permitting stream-id reuse. A later frame in an accepted
-batch stays valid even if an earlier close evicts its tombstone. Pre-adoption browser reconnects
-replay the initial handshake only once. The nonce-CSP bridge validates the entire
+races harmless while the ID remains in history. Clients must avoid reusing IDs
+even after eviction. A later frame in an accepted batch stays valid even if an
+earlier close evicts its tombstone. Before WELCOME the browser can open up to
+two replacement sockets, sending the queued HELLO once per open socket. After
+WELCOME the bridge never reconnects. The nonce-CSP bridge validates the entire
 downlink message before delivery. Native bridges receive existing batches in groups
 of at most 256 KiB at complete frame boundaries, without a batching timer; a larger
 single frame retains its 1 MiB payload limit. Small batches and standalone frames
@@ -1429,7 +1431,7 @@ with larger pages can therefore have a lower safe connection count.
 
 > **Shutdown note** &nbsp; The bundled systemd and Docker Compose definitions allow 25 seconds for the proxy's default 15-second graceful drain before the supervisor may force termination.
 
-> **Operational note** &nbsp; The FakeTLS path uses one strict ClientHello parser for validation, SNI, cipher selection, and PQ key-share detection. It rejects inconsistent nested lengths and non-32-byte Session IDs; current Telegram MTProto-over-TLS clients use a 32-byte Session ID, which the proxy echoes in its TLS-like ServerHello template.
+> **Operational note** &nbsp; SNI routing reads the ClientHello independently of FakeTLS cipher and key-share selection. The strict authentication parser rejects inconsistent nested lengths and non-32-byte Session IDs. Current Telegram MTProto-over-TLS clients use a 32-byte Session ID, which the proxy echoes in its TLS-like ServerHello template.
 
 FakeTLS prepares keyed HMAC state once per configured user at startup and copies
 it for each authentication trial. This avoids repeated inner-pad preparation and

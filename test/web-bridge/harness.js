@@ -468,9 +468,14 @@ cases['failure before first open replays exactly one HELLO'] = (t) => {
 };
 
 cases['retry limit gives up after two retries'] = (t) => {
-  const p = boot({ native: true });
-  for (let i = 0; i < 2; i++) { p.sockets[i].close(); p.runNextTimer(); }
-  p.sockets[2].close();
+  const p = boot({ native: true, synchronousHello: true });
+  for (let i = 0; i < 3; i++) {
+    p.sockets[i].open();
+    t.eq(p.sockets[i].sent.length, 1, 'one HELLO per open socket');
+    t.ok(p.sockets[i].sent[0].equals(HELLO), 'each attempt preserves HELLO bytes');
+    p.sockets[i].close();
+    if (i < 2) p.runNextTimer();
+  }
   t.eq(p.sockets.length, 3, 'only two replacement sockets');
   t.eq(p.timers.length, 0, 'no timer after retry exhaustion');
   t.ok(p.controls().some(c => c.state === 'failed'), 'retry exhaustion reported');
