@@ -296,8 +296,8 @@ def read_log_tail(path: Path, max_lines: int = 30) -> list[str]:
     return lines[-max_lines:]
 
 
-def build_tls_auth_client_hello(secret: bytes, hostname: str) -> bytes:
-    """Build MTProto TLS-auth ClientHello with SNI and a supported X25519 share.
+def build_tls_auth_client_hello(secret: bytes, hostname: str, *, hybrid: bool = False) -> bytes:
+    """Build a test ClientHello with SNI and a classic or hybrid share.
 
     Keeps MTProto-specific fixed offsets:
     - digest/random field at 11..43
@@ -312,7 +312,8 @@ def build_tls_auth_client_hello(secret: bytes, hostname: str) -> bytes:
     sni_list_len = 1 + 2 + len(host)
     sni_ext_len = 2 + sni_list_len
     supported_versions_ext_len = 3
-    key_share_ext_len = 2 + 4 + 32
+    group, share_size = (0x11EC, 1216) if hybrid else (0x001D, 32)
+    key_share_ext_len = 2 + 4 + share_size
 
     body_len = (
         2  # legacy_version
@@ -399,11 +400,10 @@ def build_tls_auth_client_hello(secret: bytes, hostname: str) -> bytes:
     packet[pos : pos + 2] = b"\x03\x04"
     pos += 2
 
-    # key_share extension: X25519, with the required 32-byte client share.
-    packet[pos : pos + 10] = struct.pack(">HHHHH", 0x0033, key_share_ext_len, 36, 0x001D, 32)
+    packet[pos : pos + 10] = struct.pack(">HHHHH", 0x0033, key_share_ext_len, 4 + share_size, group, share_size)
     pos += 10
-    packet[pos : pos + 32] = os.urandom(32)
-    pos += 32
+    packet[pos : pos + share_size] = os.urandom(share_size)
+    pos += share_size
 
     if pos != len(packet):
         raise RuntimeError("internal tls-auth packet builder length mismatch")

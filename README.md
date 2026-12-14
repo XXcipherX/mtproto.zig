@@ -246,7 +246,8 @@ zig build -Doptimize=fast bench -- handshake-path --iterations=200000 --candidat
 # 30-second multithreaded soak (crash/stability guard)
 make soak
 
-# Real daemon smoke: launches the binary, verifies a valid FakeTLS handshake,
+# Real daemon smoke verifies complete classic and hybrid FakeTLS responses
+# with desync enabled, including the session ID, selected suite and HMAC,
 # and rejects the same SNI with a bad secret
 zig build
 python3 test/daemon_smoke.py --binary zig-out/bin/mtproto-proxy

@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,7 +82,7 @@ def recv_until(sock: socket.socket, size: int, timeout_sec: float) -> bytes:
         readable, _, _ = select.select([sock], [], [], timeout)
         if not readable:
             continue
-        chunk = sock.recv(4096)
+        chunk = sock.recv(min(4096, size - len(data)))
         if not chunk:
             break
         data += chunk
@@ -100,6 +102,8 @@ def read_fake_tls_response(sock: socket.socket) -> bytes:
 
     if len(got) < need:
         got += recv_until(sock, need - len(got), 1.0)
+    if len(got) == need:
+        got += recv_until(sock, int.from_bytes(got[-2:], "big"), 1.0)
     return got
 
 
@@ -126,10 +130,23 @@ def is_valid_fake_tls_response(got: bytes) -> bool:
     return int.from_bytes(app_header[3:5], "big") > 0
 
 
-def verify_fake_tls_response(sock: socket.socket) -> None:
-    got = read_fake_tls_response(sock)
+def verify_fake_tls_response(got: bytes, hello: bytes, secret: bytes, *, hybrid: bool = False) -> None:
     if not is_valid_fake_tls_response(got):
         raise RuntimeError(f"invalid FakeTLS response: got {len(got)} bytes")
+    group, size = (0x11EC, 1120) if hybrid else (0x001D, 32)
+    end = 5 + int.from_bytes(got[3:5], "big")
+    if (end != 95 + size or got[5] != 2 or int.from_bytes(got[6:9], "big") != end - 9 or
+            got[9:11] != b"\x03\x03" or got[43:76] != hello[43:76] or
+            got[76:78] != hello[78:80] or got[78] != 0):
+        raise RuntimeError("incorrect ServerHello framing, session ID or cipher")
+    extensions = struct.pack(">8H", 14 + size, 43, 2, 0x0304, 51, 4 + size, group, size)
+    if got[79:95] != extensions:
+        raise RuntimeError("incorrect ServerHello versions or key share")
+    if len(got) != end + 11 + int.from_bytes(got[end + 9:end + 11], "big"):
+        raise RuntimeError("incomplete or oversized FakeTLS application record")
+    signed = hello[11:43] + got[:11] + bytes(32) + got[43:]
+    if not hmac.compare_digest(got[11:43], hmac.digest(secret, signed, "sha256")):
+        raise RuntimeError("incorrect FakeTLS response HMAC")
 
 
 def verify_bad_secret_rejected(
@@ -170,7 +187,7 @@ def verify_graceful_shutdown(
     ) as sock:
         hello = build_tls_auth_client_hello(bytes.fromhex(SECRET_HEX), TLS_DOMAIN)
         sock.sendall(hello)
-        verify_fake_tls_response(sock)
+        verify_fake_tls_response(read_fake_tls_response(sock), hello, bytes.fromhex(SECRET_HEX))
 
         started = time.monotonic()
         proc.terminate()
@@ -222,7 +239,7 @@ def write_smoke_config(path: Path, port: int) -> None:
             [censorship]
             tls_domain = "{TLS_DOMAIN}"
             mask = false
-            desync = false
+            desync = true
 
             [access.users]
             smoke = "{SECRET_HEX}"
@@ -304,9 +321,9 @@ def main() -> int:
                 args.port,
                 args.startup_timeout_sec,
             ) as sock:
-                hello = build_tls_auth_client_hello(bytes.fromhex(SECRET_HEX), TLS_DOMAIN)
+                hello = build_tls_auth_client_hello(bytes.fromhex(SECRET_HEX), TLS_DOMAIN, hybrid=True)
                 sock.sendall(hello)
-                verify_fake_tls_response(sock)
+                verify_fake_tls_response(read_fake_tls_response(sock), hello, bytes.fromhex(SECRET_HEX), hybrid=True)
                 print("positive FakeTLS handshake passed")
             verify_bad_secret_rejected(proc, args, build_tls_auth_client_hello)
             verify_graceful_shutdown(proc, args, build_tls_auth_client_hello)

@@ -235,6 +235,7 @@ def main() -> int:
 
     sys.path.insert(0, str(ROOT / "test"))
     from capacity_connections_probe import build_tls_auth_client_hello
+    from daemon_smoke import verify_fake_tls_response
     from stress_crypto import client_ciphers
 
     fake_dc = FakeDatacenter()
@@ -270,8 +271,8 @@ def main() -> int:
                 client.sendall(hello)
 
                 server_records = [recv_tls_record(client) for _ in range(3)]
-                if [record_type for record_type, _ in server_records] != [0x16, 0x14, 0x17]:
-                    raise AssertionError("proxy returned an invalid FakeTLS record sequence")
+                response = b"".join(tls_record(kind, body) for kind, body in server_records)
+                verify_fake_tls_response(response, hello, bytes.fromhex(SECRET_HEX))
 
                 handshake = generate_obfuscated_handshake(obf_gen)
                 send, receive = client_ciphers(handshake, bytes.fromhex(SECRET_HEX))
