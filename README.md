@@ -37,7 +37,7 @@ Disguises Telegram traffic as standard TLS 1.3 HTTPS to bypass network censorshi
 | **MTProto v2** | Obfuscation | AES-256-CTR encrypted tunneling (abridged, intermediate, secure) |
 | **DRS** | Dynamic Record Sizing | Mimics real browser TLS behavior (Chrome/Firefox) to resist fingerprinting |
 | **Multi-user** | Access Control | Independent secret-based authentication per user |
-| **Anti-replay** | Timestamp + Digest Cache | Rejects replayed handshakes outside ±2 min window AND detects ТСПУ Revisor active probes |
+| **Anti-replay** | Timestamp + Digest Cache | Accepts clock skew through ±120 seconds and rejects duplicate canonical digests retained in a bounded cache |
 | **Masking** | Connection Cloaking | Forwards unauthenticated clients either to `tls_domain:443` or, for self-domain installs, to a local Caddy 404 backend |
 | **WEB Proxy** | Browser HTTPS Carrier | Runs Telegram Desktop, Android and iOS WEB links in parallel with ordinary MTProto, using the existing Caddy instance for real TLS/WebSocket termination |
 | **PQ FakeTLS** | DPI Evasion | Answers `X25519MLKEM768` (`0x11ec`) offers with a synthetic ML-KEM-768 ciphertext and a fresh X25519 public key |

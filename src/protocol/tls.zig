@@ -227,7 +227,7 @@ pub fn validateTlsHandshakeDetailed(
     ignore_time_skew: bool,
     diagnostic: *TlsValidationDiagnostic,
 ) !?TlsValidation {
-    return validateTlsHandshakeImpl(allocator, handshake, secrets, null, ignore_time_skew, diagnostic);
+    return validateTlsHandshakeImpl(allocator, handshake, secrets, null, ignore_time_skew, diagnostic, runtime_time.realtimeSeconds);
 }
 
 /// The immutable startup snapshot owns these keyed contexts in secret order.
@@ -241,7 +241,7 @@ pub fn validateTlsHandshakePrepared(
     diagnostic: *TlsValidationDiagnostic,
 ) !?TlsValidation {
     if (prepared_hmacs.len != secrets.len) return error.InvalidPreparedSecrets;
-    return validateTlsHandshakeImpl(allocator, handshake, secrets, prepared_hmacs, ignore_time_skew, diagnostic);
+    return validateTlsHandshakeImpl(allocator, handshake, secrets, prepared_hmacs, ignore_time_skew, diagnostic, runtime_time.realtimeSeconds);
 }
 
 fn validateTlsHandshakeImpl(
@@ -251,6 +251,7 @@ fn validateTlsHandshakeImpl(
     prepared_hmacs: ?[]const PreparedHmacState,
     ignore_time_skew: bool,
     diagnostic: *TlsValidationDiagnostic,
+    comptime nowSeconds: fn () i64,
 ) !?TlsValidation {
     _ = allocator;
 
@@ -284,7 +285,7 @@ fn validateTlsHandshakeImpl(
     const zero_digest: [constants.tls_digest_len]u8 = @splat(0);
 
     const now: i64 = if (!ignore_time_skew)
-        runtime_time.realtimeSeconds()
+        nowSeconds()
     else
         0;
 
@@ -1054,6 +1055,37 @@ fn buildSizedTestClientHello(buffer: []u8, pq: bool, x25519: bool, secret: *cons
     const digest = crypto.sha256Hmac(secret, buffer);
     @memcpy(buffer[constants.tls_digest_pos..][0..constants.tls_digest_len], &digest);
     return buffer;
+}
+
+test "authenticated timestamp skew includes both 120 second boundaries" {
+    const Clock = struct {
+        fn now() i64 {
+            return 1_700_000_000;
+        }
+    };
+    const secrets = [_]UserSecret{.{ .name = "alice", .secret = @splat(0x1a) }};
+    const prepared = [_]PreparedHmacState{PreparedHmacState.init(&secrets[0].secret)};
+    var storage: [256]u8 = undefined;
+    for ([_]i64{ -121, -120, -119, 0, 119, 120, 121 }) |skew| {
+        const hello = buildSizedTestClientHello(&storage, false, true, &secrets[0].secret);
+        const canonical = hello[constants.tls_digest_pos..][0..32].*;
+        const stamp: u32 = @intCast(Clock.now() - skew);
+        var encoded: [4]u8 = undefined;
+        std.mem.writeInt(u32, &encoded, stamp, .little);
+        for (encoded, 0..) |byte, i| hello[constants.tls_digest_pos + 28 + i] ^= byte;
+        var diagnostic: TlsValidationDiagnostic = .{};
+        var result = try validateTlsHandshakeImpl(std.testing.allocator, hello, &secrets, &prepared, false, &diagnostic, Clock.now);
+        defer if (result) |*value| value.wipe();
+        if (@abs(skew) <= 120) {
+            try std.testing.expect(result != null);
+            try std.testing.expectEqual(stamp, result.?.timestamp);
+            try std.testing.expectEqualSlices(u8, &canonical, &result.?.canonical_hmac);
+        } else {
+            try std.testing.expect(result == null);
+            try std.testing.expectEqual(TlsValidationFailure.timestamp_skew, diagnostic.failure);
+            try std.testing.expectEqual(@as(?i64, skew), diagnostic.timestamp_skew_s);
+        }
+    }
 }
 
 test "prepared FakeTLS HMAC snapshots preserve cold validation and remain reusable" {

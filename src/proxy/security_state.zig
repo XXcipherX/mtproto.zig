@@ -170,8 +170,11 @@ pub const ReplayCache = struct {
     }
 
     pub fn checkAndInsert(self: *ReplayCache, digest: *const [32]u8) bool {
+        return self.checkAndInsertAt(digest, @divTrunc(runtime_time.monotonicMilli(), 1000));
+    }
+
+    fn checkAndInsertAt(self: *ReplayCache, digest: *const [32]u8, now_s: i64) bool {
         const key = digestKey(digest);
-        const now_s = @divTrunc(runtime_time.monotonicMilli(), 1000);
         const start = self.indexFor(key);
 
         var first_stale_idx: ?usize = null;
@@ -482,6 +485,25 @@ test "replay cache compares full digest on key collision" {
     try std.testing.expect(!cache.checkAndInsert(&digest_b));
     try std.testing.expect(cache.checkAndInsert(&digest_a));
     try std.testing.expect(cache.checkAndInsert(&digest_b));
+}
+
+test "replay cache first prefers stale entries strictly after the 240 second horizon" {
+    var cache: ReplayCache = .{};
+    const fresh: [32]u8 = @splat(0);
+    const start = cache.indexFor(ReplayCache.digestKey(&fresh));
+    const second = (start + 1) & (ReplayCache.BUCKETS - 1);
+    for ([_]i64{ 240, 241 }) |age| {
+        for (0..ReplayCache.MAX_PROBES) |i| {
+            const idx = (start + i) & (ReplayCache.BUCKETS - 1);
+            cache.entries[idx] = .{ .used = true, .key = 1, .last_seen_s = 999 };
+        }
+        cache.entries[start].last_seen_s = 1000 - age;
+        cache.entries[second].last_seen_s = 700;
+        try std.testing.expect(!cache.checkAndInsertAt(&fresh, 1000));
+        const victim = if (age == 240) second else start;
+        try std.testing.expectEqual(@as(u64, 0), cache.entries[victim].key);
+        try std.testing.expect(cache.checkAndInsertAt(&fresh, 1240));
+    }
 }
 
 test "replay cache replaces oldest live entry without reporting false replay" {
