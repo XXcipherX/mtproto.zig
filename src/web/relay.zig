@@ -1288,7 +1288,7 @@ pub const Relay = struct {
             return;
         }
         if (request.method == .other) {
-            self.respondStatus(conn, "405 Method Not Allowed");
+            self.respondPage(conn, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", "", false, false);
             return;
         }
         const entry = self.site.find(request.path()) orelse {
@@ -2868,8 +2868,26 @@ test "fragment storage retains the two MiB cap and charges its full capacity" {
 }
 
 fn publicNotModified(request: *const http.Request, etag: []const u8) bool {
-    const condition = request.header("if-none-match") orelse return false;
-    return std.mem.eql(u8, condition, etag) or std.mem.eql(u8, condition, "*");
+    var matched = false;
+    for (request.headers()) |field| {
+        if (!std.ascii.eqlIgnoreCase(field.name, "if-none-match")) continue;
+        var rest = field.value;
+        if (std.mem.eql(u8, rest, "*")) return request.headerCount("if-none-match") == 1;
+        // RFC 9110 §13.1.2 uses weak comparison. Commas inside opaque tags
+        // are data, so consume each quoted tag before looking for a separator.
+        while (rest.len > 0) {
+            rest = std.mem.trimStart(u8, rest, " \t,");
+            if (rest.len == 0) break;
+            if (std.mem.startsWith(u8, rest, "W/")) rest = rest[2..];
+            if (rest.len == 0 or rest[0] != '"') return false;
+            const end = std.mem.findScalarPos(u8, rest, 1, '"') orelse return false;
+            for (rest[1..end]) |c| if (c < 0x21 or c == 0x7f) return false;
+            if (std.mem.eql(u8, rest[0 .. end + 1], etag)) matched = true;
+            rest = std.mem.trimStart(u8, rest[end + 1 ..], " \t");
+            if (rest.len > 0 and rest[0] != ',') return false;
+        }
+    }
+    return matched;
 }
 
 test "aggregate budget charges retained byte-list capacity and rejects growth before allocation" {
@@ -3527,16 +3545,25 @@ test "no public directory keeps unsupported methods on the bodyless 404 default"
     }
     relay.servePublic(&conn, &request);
     try expectQueuedBodylessStatus(&conn, "405 Method Not Allowed");
+    var parts: [1]posix.iovec_const = undefined;
+    try std.testing.expectEqual(@as(usize, 1), conn.out.prepareIovecs(&parts));
+    try std.testing.expect(std.mem.find(u8, parts[0].base[0..parts[0].len], "\r\nAllow: GET, HEAD\r\n") != null);
 }
 
-test "public ETag matching accepts only the exact validator or wildcard" {
+test "public If-None-Match compares weakly across lists and repeated lines" {
     const exact = try http.parse("GET /asset.css HTTP/1.1\r\nHost: relay.example.com\r\nIf-None-Match: \"abc\"\r\n\r\n");
     const wildcard = try http.parse("GET /asset.css HTTP/1.1\r\nHost: relay.example.com\r\nIf-None-Match: *\r\n\r\n");
     const weak = try http.parse("GET /asset.css HTTP/1.1\r\nHost: relay.example.com\r\nIf-None-Match: W/\"abc\"\r\n\r\n");
     const different = try http.parse("GET /asset.css HTTP/1.1\r\nHost: relay.example.com\r\nIf-None-Match: \"def\"\r\n\r\n");
     try std.testing.expect(publicNotModified(&exact, "\"abc\""));
     try std.testing.expect(publicNotModified(&wildcard, "\"abc\""));
-    try std.testing.expect(!publicNotModified(&weak, "\"abc\""));
+    try std.testing.expect(publicNotModified(&weak, "\"abc\""));
+    const list = try http.parse("HEAD / HTTP/1.1\r\nHost: h\r\nIf-None-Match: \"old\"\r\nIf-None-Match: \"x,y\", W/\"abc\"\r\n\r\n");
+    try std.testing.expect(publicNotModified(&list, "\"abc\""));
+    try std.testing.expect(publicNotModified(&list, "\"x,y\""));
+    try std.testing.expect(!publicNotModified(&list, "\"ABC\""));
+    const invalid = try http.parse("GET / HTTP/1.1\r\nHost: h\r\nIf-None-Match: \"abc\"extra\r\n\r\n");
+    try std.testing.expect(!publicNotModified(&invalid, "\"abc\""));
     try std.testing.expect(!publicNotModified(&different, "\"abc\""));
 }
 
