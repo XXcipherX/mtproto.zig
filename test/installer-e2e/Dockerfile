@@ -2,7 +2,7 @@ ARG BASE_IMAGE=debian:12
 
 # Reuse the Docker Official Image's static engine/CLI binaries, but exercise all
 # installer logic and package interactions in the distribution named above.
-FROM docker:dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c AS docker_dist
+FROM docker:dind@sha256:788c403e819858c41171119a6fa32ac79431d3ea5b50596a9712a5a7db5a1679 AS docker_dist
 
 FROM ${BASE_IMAGE}
 
