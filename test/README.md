@@ -50,6 +50,42 @@ under test. Run one image locally with:
 MTPROTO_INSTALLER_E2E_IMAGE=debian:12 test/installer-e2e/run.sh
 ```
 
+### FakeTLS and zapret2
+
+The Ubuntu 24.04 entry also runs `installer-e2e/faketls.py`. To reproduce
+that entry on a disposable Linux host with Zig 0.17.1 and privileged Docker,
+prepare the two test executables in the same checkout first.
+
+```bash
+zig build -Doptimize=fast stress-tools
+MTPROTO_INSTALLER_E2E_IMAGE=ubuntu:24.04 test/installer-e2e/run.sh
+```
+
+The HTTP checks still use the shipping image. The extra relay test runs in
+two fresh network namespaces connected only to each other. Python 3.12
+creates client sockets in the peer namespace with `os.setns`. The test-only
+proxy routes DC1 to the loopback stress fixture through `--e2e-dc-port`.
+The test starts a separate real nfqws2 process from the verified unit's
+`ExecStart` and uses the installed helper's nftables rule generator. The
+normal installer tests cover systemd supervision separately.
+
+Each Split-TLS setting runs four phases on one proxy process. The phases
+are control, enabled, stopped and restarted. Each opens classic X25519 and
+hybrid X25519MLKEM768 sessions over both IPv4 and IPv6. Check the
+`*.zapret2-traffic.log` artifact for per-session counter deltas. Active cases
+require a queued SYN+ACK. With Split-TLS off, require a ServerHello queue
+match and marked output segments. With Split-TLS on, check the unmarked
+continuation after the initial byte. The full prefix may never enter the
+ServerHello queue in that mode.
+
+The client verifies the FakeTLS response HMAC, record framing and selected
+group, then uses a fresh obfuscated nonce. The DC and client verify payloads
+and sequence numbers in both directions. Existing sessions exchange more
+frames across each transition and drain to EOF after a final half-close.
+Bad secrets must be rejected with masking disabled. Timeouts fail the run.
+This tests FakeTLS transport compatibility, including the hybrid wire format.
+It does not establish a TLS session with a PQ key exchange or measure DPI.
+
 ## WEB bridge contract
 
 WEB output regressions use real nonblocking sockets to require zero queue

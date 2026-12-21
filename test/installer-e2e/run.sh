@@ -477,7 +477,11 @@ if [[ "$expected" == false ]]; then
     verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.zapret2.log"
     verify_install true
 fi
-docker exec -e INSTALLER_E2E=1 "$CONTAINER" bash /workspace/test/installer-e2e/zapret2.sh "$BASE_IMAGE"
+docker exec -e INSTALLER_E2E=1 "$CONTAINER" bash /workspace/test/installer-e2e/zapret2.sh "$BASE_IMAGE" \
+    2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.zapret2-traffic.log"
+if [[ "$BASE_IMAGE" == ubuntu:24.04 ]]; then
+    grep -Fx 'FakeTLS zapret2 E2E passed' "$LOG_DIR/${SAFE_IMAGE}.zapret2-traffic.log" >/dev/null
+fi
 run_installer -e ENABLE_ZAPRET2=false 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.zapret2-off.log"
 verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.zapret2-off.log"
 verify_install

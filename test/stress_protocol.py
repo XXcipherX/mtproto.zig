@@ -369,26 +369,37 @@ class ClientSession:
         handshake: bytes,
         payload_size: int,
         timeout: float,
+        *,
+        connected_socket: socket.socket | None = None,
+        hybrid: bool = False,
+        verify_server: bool = False,
     ) -> ClientSession:
-        # Linux routes the full 127/8 block locally. Four source /24s keep a
-        # high-churn generator from exhausting one client-side 4-tuple range.
-        source_ip = f"127.{1 + connection_id % 4}.0.1"
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(
+        if connected_socket is None:
+            # Four loopback source /24s keep the stress generator from exhausting
+            # one client-side 4-tuple range.
+            source_ip = f"127.{1 + connection_id % 4}.0.1"
+            connection = asyncio.open_connection(
                 "127.0.0.1", proxy_port, local_addr=(source_ip, 0), limit=64 * 1024
-            ),
-            timeout,
-        )
+            )
+        else:
+            connection = asyncio.open_connection(sock=connected_socket, limit=64 * 1024)
+        reader, writer = await asyncio.wait_for(connection, timeout)
         transmit: AesCtr | None = None
         receive: AesCtr | None = None
         try:
-            hello = build_tls_auth_client_hello(bytes.fromhex(SECRET_HEX), TLS_DOMAIN)
+            secret = bytes.fromhex(SECRET_HEX)
+            hello = build_tls_auth_client_hello(secret, TLS_DOMAIN, hybrid=hybrid)
             writer.write(hello)
             await asyncio.wait_for(writer.drain(), timeout)
             records = [await read_tls_record(reader, timeout) for _ in range(3)]
             if [kind for kind, _ in records] != [0x16, 0x14, 0x17]:
                 raise IntegrityError("invalid FakeTLS server record sequence")
-            transmit, receive = client_ciphers(handshake, bytes.fromhex(SECRET_HEX))
+            if verify_server:
+                from daemon_smoke import verify_fake_tls_response
+
+                response = b"".join(tls_record(kind, body) for kind, body in records)
+                verify_fake_tls_response(response, hello, secret, hybrid=hybrid)
+            transmit, receive = client_ciphers(handshake, secret)
             session = cls(connection_id, user, reader, writer, transmit, receive)
             # Pipeline the first framed request after the real obfuscated nonce.
             prefix = tls_record(0x14, b"\x01") + tls_record(0x17, handshake)

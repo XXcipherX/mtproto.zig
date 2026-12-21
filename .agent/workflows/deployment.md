@@ -53,7 +53,7 @@ zig fmt --check build.zig src test/hardware_aes_probe.zig
 python3 -m py_compile deploy/web_probe.py test/*.py test/web-bridge/*.py
 python3 -m unittest discover -s test -p 'test_probe_helpers.py'
 python3 -m unittest discover -s test -p 'test_web_setup_probe.py'
-shellcheck --severity=error docker-entrypoint.sh deploy/*.sh deploy/monitor/*.sh test/check_hardware_aes.sh test/run_fuzz.sh test/installer-e2e/run.sh test/installer-e2e/fake-*
+shellcheck --severity=error docker-entrypoint.sh deploy/*.sh deploy/monitor/*.sh test/check_hardware_aes.sh test/run_fuzz.sh test/installer-e2e/*.sh test/installer-e2e/fake-*
 zig build test
 zig build -Doptimize=safe test
 zig build -Doptimize=safe -Dcpu=baseline test
@@ -116,6 +116,15 @@ Installer changes also require the separate `.github/workflows/installer-e2e.yml
 ```bash
 MTPROTO_INSTALLER_E2E_IMAGE=debian:12 test/installer-e2e/run.sh
 ```
+
+The Ubuntu 24.04 case additionally requires `zig build -Doptimize=fast stress-tools`
+in the checkout before running the installer harness. Keep those binaries out of
+the shipping image. The FakeTLS subtest uses two offline namespaces, the installed
+nfqws2 command and the deployment rule generator. Preserve the ServerHello HMAC
+and group checks, bad-secret rejection and bidirectional relay checks through
+stop and restart. Split-TLS can prevent a complete prefix from reaching NFQUEUE.
+Require marked split output for unsplit replies and verify the native continuation
+for Split-TLS. Changes to the shared client, verifier or DC must trigger this job.
 
 ## Docker Image Defaults
 

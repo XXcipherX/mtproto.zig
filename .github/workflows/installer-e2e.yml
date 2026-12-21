@@ -13,6 +13,11 @@ on:
       - "deploy/**"
       - "src/**"
       - "test/installer-e2e/**"
+      - "test/capacity_connections_probe.py"
+      - "test/daemon_smoke.py"
+      - "test/process_e2e.py"
+      - "test/stress_crypto.py"
+      - "test/stress_protocol.py"
   pull_request:
     branches: [main]
     paths:
@@ -24,6 +29,11 @@ on:
       - "deploy/**"
       - "src/**"
       - "test/installer-e2e/**"
+      - "test/capacity_connections_probe.py"
+      - "test/daemon_smoke.py"
+      - "test/process_e2e.py"
+      - "test/stress_crypto.py"
+      - "test/stress_protocol.py"
 
 concurrency:
   group: installer-e2e-${{ github.ref }}
@@ -99,6 +109,16 @@ jobs:
 
       - name: Load current image
         run: docker load -i "$RUNNER_TEMP/installer-e2e-image/installer-e2e-image.tar"
+
+      - name: Setup Zig for the offline FakeTLS relay
+        if: matrix.image == 'ubuntu:24.04'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build test-only proxy and obfuscated nonce generator
+        if: matrix.image == 'ubuntu:24.04'
+        run: zig build -Doptimize=fast stress-tools
 
       - name: Run isolated installer E2E
         env:

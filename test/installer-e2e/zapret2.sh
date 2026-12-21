@@ -127,3 +127,24 @@ test "$(docker inspect -f '{{.Id}}' mtproto-proxy mtproto-web-relay mtproto-mask
 systemctl is-active --quiet mtproto-proxy
 client '[2001:db8:1::1]' web.example.test
 echo 'zapret2 host lifecycle and traffic checks passed'
+
+# The HTTP checks above exercise the installed shipping image on every distro.
+# Use a separate offline pair for the test-only direct DC override (Python 3.12).
+if [[ "$1" == ubuntu:24.04 ]]; then
+    check
+    ip netns add mt-fake-server
+    trap 'ip netns del mt-fake-server; ip netns del mt-client; nft delete table inet mt_observe' EXIT
+    ip netns add mt-fake-client
+    trap 'ip netns del mt-fake-client; ip netns del mt-fake-server; ip netns del mt-client; nft delete table inet mt_observe' EXIT
+    ip -n mt-fake-server link add srv type veth peer name cli netns mt-fake-client
+    for side in server client; do
+        if [[ "$side" == server ]]; then dev=srv; id=1; else dev=cli; id=2; fi
+        ip -n "mt-fake-$side" link set lo up
+        ip -n "mt-fake-$side" addr add "198.18.1.$id/30" dev "$dev"
+        ip -n "mt-fake-$side" -6 addr add "2001:db8:2::$id/64" dev "$dev" nodad
+        ip -n "mt-fake-$side" link set "$dev" up
+    done
+    timeout --kill-after=5 150 ip netns exec mt-fake-server \
+        python3 -I -u /workspace/test/installer-e2e/faketls.py
+    check
+fi

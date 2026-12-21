@@ -76,7 +76,7 @@ jobs:
         run: zig fmt --check build.zig src test/hardware_aes_probe.zig
 
       - name: Check Python harness syntax
-        run: python3 -m py_compile deploy/web_probe.py deploy/setup_zapret2.py test/*.py test/web-bridge/*.py
+        run: python3 -m py_compile deploy/web_probe.py deploy/setup_zapret2.py test/*.py test/web-bridge/*.py test/installer-e2e/*.py
 
       - name: Check optional zapret2 installation and update contracts
         run: python3 -m unittest discover -s test -p 'test_zapret2.py'

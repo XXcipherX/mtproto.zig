@@ -306,7 +306,11 @@ prevents a green installer result from actually exercising an older published
 `latest` image. Source, build, entrypoint, and image-definition changes therefore
 also trigger the installer matrix. It verifies SYNFIX persistence and tests the
 optional zapret2 service with real IPv4 and IPv6 clients in a network namespace.
-Its NFQUEUE rules live only for the lifetime of the service.
+Its NFQUEUE rules live only for the lifetime of the service. In addition to
+HTTPS masking and WEB, the Ubuntu 24.04 job exercises authenticated classic
+and PQ FakeTLS through the installed nfqws2 profile and a local test DC.
+It checks data integrity across stop and restart with Split-TLS off and on.
+See the [offline relay scenarios](test/README.md#faketls-and-zapret2).
 
 `zig build test` runs the tests reachable from `src/main.zig` plus `src/bench.zig`. A normal `zig build` installs only `mtproto-proxy`; benchmark execution remains explicit through `bench`/`soak`, and `zig build install-bench` installs `mtproto-bench` when a standalone benchmark binary is needed.
 MiddleProxy regression coverage compares coalesced input with bytewise, CBC-boundary,
