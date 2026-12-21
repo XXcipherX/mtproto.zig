@@ -11,6 +11,23 @@ FUZZ_ITERATIONS ?= 100K
 # Production: fast + PIE by default; set true for safe + PIE.
 DATAPLANE_SAFETY ?= false
 
+# Preserve an omitted setting across SSH. Only pass literal booleans to the host.
+ZAPRET2_ENV :=
+ifneq ($(filter deploy migrate deploy-tunnel deploy-tunnel-only,$(MAKECMDGOALS)),)
+ifneq ($(origin ENABLE_ZAPRET2),undefined)
+ifeq ($(ENABLE_ZAPRET2),true)
+ifneq ($(filter deploy-tunnel deploy-tunnel-only,$(MAKECMDGOALS)),)
+$(error zapret2 requires a host-network proxy)
+endif
+ZAPRET2_ENV := ENABLE_ZAPRET2=true
+else ifeq ($(ENABLE_ZAPRET2),false)
+ZAPRET2_ENV := ENABLE_ZAPRET2=false
+else
+$(error ENABLE_ZAPRET2 must be true or false)
+endif
+endif
+endif
+
 build:
 	zig build
 
@@ -42,7 +59,7 @@ deploy:
 	zig build -Doptimize=fast -Ddataplane_safety="$(DATAPLANE_SAFETY)" -Dtarget=x86_64-linux -Dcpu=x86_64_v3
 	ssh root@$(SERVER) 'systemctl stop mtproto-proxy || true'
 	scp zig-out/bin/mtproto-proxy root@$(SERVER):/opt/mtproto-proxy/
-	scp deploy/*.sh root@$(SERVER):/opt/mtproto-proxy/
+	scp deploy/*.sh deploy/setup_zapret2.py root@$(SERVER):/opt/mtproto-proxy/
 	-if [ -f $(CONFIG) ]; then \
 		scp $(CONFIG) root@$(SERVER):/opt/mtproto-proxy/config.toml; \
 	fi
@@ -54,6 +71,7 @@ deploy:
 		rm .env.tmp_deploy; \
 	fi
 	ssh root@$(SERVER) 'systemctl start mtproto-proxy && systemctl status mtproto-proxy --no-pager'
+	ssh root@$(SERVER) '$(ZAPRET2_ENV) python3 -I /opt/mtproto-proxy/setup_zapret2.py'
 
 migrate:
 	@if [ -z "$(SERVER)" ]; then echo "Usage: make migrate SERVER=<ip> [PASSWORD=<pass>]"; exit 1; fi

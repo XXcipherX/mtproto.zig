@@ -27,7 +27,7 @@ dump_debug() {
         'docker ps -a; docker logs --tail=200 mtproto-proxy; docker logs --tail=200 mtproto-web-relay; docker logs --tail=200 mtproto-mask-caddy' \
         >"$LOG_DIR/${SAFE_IMAGE}.services.log" 2>&1 || true
     docker exec "$CONTAINER" bash -lc \
-        'iptables -S; iptables -t mangle -S; systemctl --failed --no-pager; systemctl status docker mtproto-proxy nfqws-mtproto mtproto-mask-health.timer --no-pager' \
+        'iptables -S; iptables -t mangle -S; nft list ruleset; systemctl --failed --no-pager; systemctl status docker mtproto-proxy mtproto-zapret2 mtproto-mask-health.timer --no-pager' \
         >"$LOG_DIR/${SAFE_IMAGE}.state.log" 2>&1 || true
 }
 
@@ -55,7 +55,7 @@ wait_for_systemd() {
 }
 
 run_installer() {
-    docker exec \
+    docker exec "$@" \
         -e DEBIAN_FRONTEND=noninteractive \
         -e REPO_RAW_URL=file:///workspace \
         -e INSTALL_DIR="$INSTALL_DIR" \
@@ -103,7 +103,7 @@ assert_no_alt_svc() {
 }
 
 verify_install() {
-    local expected_image_id
+    local expected_image_id zapret2="${1:-false}"
     expected_image_id="$(docker exec "$CONTAINER" docker image inspect -f '{{.Id}}' "$INSTALL_IMAGE")"
     docker exec -i \
         -e INSTALL_DIR="$INSTALL_DIR" \
@@ -112,6 +112,7 @@ verify_install() {
         -e CONFIG_FILE="$CONFIG_FILE" \
         -e INSTALL_IMAGE="$INSTALL_IMAGE" \
         -e EXPECTED_IMAGE_ID="$expected_image_id" \
+        -e EXPECT_ZAPRET2="$zapret2" \
         "$CONTAINER" bash -s <<'CONTAINER_TEST'
 set -Eeuo pipefail
 
@@ -164,7 +165,7 @@ if grep -Rqi -- 'nginx' "$INSTALL_DIR"; then
     exit 1
 fi
 
-for helper in setup_masking.sh setup_web.sh web_link.sh add_user.sh web_probe.py setup_nfqws.sh setup_synfix.sh setup_mask_monitor.sh; do
+for helper in setup_masking.sh setup_web.sh web_link.sh add_user.sh web_probe.py setup_zapret2.py setup_synfix.sh setup_mask_monitor.sh; do
     cmp "/workspace/deploy/$helper" "$INSTALL_DIR/$helper"
 done
 
@@ -178,7 +179,7 @@ test "$(web_proxy_link_address web.example.test 'one/two')" = 'web.example.test%
 test "$(web_proxy_link_secret dd000102030405060708090a0b0c0d0e0f path)" = 'cN0AAQIDBAUGBwgJCgsMDQ4P'
 
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config >/dev/null
-for service in docker mtproto-proxy nfqws-mtproto mtproto-mask-health.timer; do
+for service in docker mtproto-proxy mtproto-mask-health.timer; do
     systemctl is-active --quiet "$service"
 done
 systemctl is-enabled --quiet netfilter-persistent.service
@@ -195,10 +196,26 @@ done
 test "$(iptables -S INPUT | grep -c -- '-j MTPR_SYNFIX')" = 1
 iptables -S INPUT | grep -F -- '-A INPUT ! -i lo -p tcp' | grep -F -- '--dport 443' | grep -F -- '-j MTPR_SYNFIX' >/dev/null
 iptables -t mangle -S PREROUTING | grep -F -- '! -i lo' | grep -F -- '--set-xmark 0x400/' >/dev/null
-test "$(iptables -t mangle -S OUTPUT | grep -c -- '--queue-num 200')" = 1
-iptables -t mangle -S OUTPUT | grep -F -- '-A OUTPUT ! -o lo -p tcp' | grep -F -- '--sport 443' | grep -F -- '--queue-num 200' >/dev/null
 grep -F -- '-j MTPR_SYNFIX' /etc/iptables/rules.v4 >/dev/null
-grep -F -- '--queue-num 200' /etc/iptables/rules.v4 >/dev/null
+test ! -e /etc/systemd/system/nfqws-mtproto.service
+test ! -e /opt/zapret
+for snapshot in /etc/iptables/rules.v4 /etc/iptables/rules.v6; do
+    if [[ -f "$snapshot" ]]; then
+        reject_config_pattern 'NFQUEUE|mtproto_zapret2' "$snapshot"
+    fi
+done
+if [[ "$EXPECT_ZAPRET2" == true ]]; then
+    systemctl is-enabled --quiet mtproto-zapret2
+    python3 -I "$INSTALL_DIR/setup_zapret2.py" --status | grep -E '^zapret2 v.* ready on TCP/443'
+else
+    test ! -e /etc/systemd/system/mtproto-zapret2.service
+    test ! -e /usr/local/lib/mtproto-zapret2
+    test "$(python3 -I "$INSTALL_DIR/setup_zapret2.py" --status)" = 'zapret2 disabled'
+    if command -v nft >/dev/null; then
+        tables="$(nft list tables)"
+        [[ "$tables" != *mtproto_zapret2* ]]
+    fi
+fi
 if iptables -t mangle -S OUTPUT | grep -F -- '--sport 443' | grep -q -- '-j TCPMSS'; then
     echo "TCPMSS must stay disabled by default" >&2
     exit 1
@@ -333,8 +350,8 @@ CONTAINER_TEST
 verify_installer_log() {
     local log="$1"
     grep -F 'Authenticated WEB path reached Telegram (req_pq/resPQ)' "$log" >/dev/null
-    grep -F 'nfqws service started' "$log" >/dev/null
-    if grep -E 'Cannot enable firewall restoration|nfqws setup failed|Unnecessary header_up X-Forwarded-For|Caddyfile input is not formatted' "$log"; then
+    grep -E '^zapret2 (disabled|v.* ready on TCP/443)' "$log" >/dev/null
+    if grep -E 'Cannot enable firewall restoration|zapret2 setup failed|Unnecessary header_up X-Forwarded-For|Caddyfile input is not formatted' "$log"; then
         echo "Unexpected installer diagnostic in $log" >&2
         return 1
     else
@@ -365,6 +382,8 @@ echo "::group::Boot isolated systemd + Docker host"
 docker run -d \
     --name "$CONTAINER" \
     --privileged \
+    --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    --sysctl net.ipv6.conf.default.disable_ipv6=0 \
     --cgroupns=host \
     --tmpfs /run \
     --tmpfs /run/lock \
@@ -411,9 +430,25 @@ docker exec "$CONTAINER" docker push "$INSTALL_IMAGE" >/dev/null
 echo "::endgroup::"
 
 echo "::group::Fresh Docker Compose install"
-run_installer 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.install.log"
+for installer in install.sh install_docker_compose.sh setup_tunnel.sh; do
+    for invalid in '' yes 1 False; do
+        if result="$(docker exec -e ENABLE_ZAPRET2="$invalid" "$CONTAINER" bash "/workspace/deploy/$installer" 2>&1)"; then
+            echo "$installer accepted an invalid zapret2 value" >&2
+            exit 1
+        fi
+        [[ "$result" == *"ENABLE_ZAPRET2 must be true or false"* ]]
+        docker exec "$CONTAINER" test ! -e "$CONFIG_FILE"
+    done
+done
+first=()
+expected=false
+case "$BASE_IMAGE" in
+    debian:13) first=(-e ENABLE_ZAPRET2=false) ;;
+    ubuntu:26.04) first=(-e ENABLE_ZAPRET2=true); expected=true ;;
+esac
+run_installer "${first[@]}" 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.install.log"
 verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.install.log"
-verify_install 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.verify.log"
+verify_install "$expected" 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.verify.log"
 verify_masking_maintenance_lock 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.maintenance-lock.log"
 echo "::endgroup::"
 
@@ -432,8 +467,23 @@ if [[ "$before_hash" != "$after_hash" ]]; then
     echo "config.toml changed across identical installer rerun" >&2
     exit 1
 fi
-verify_install 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.verify-reinstall.log"
+verify_install "$expected" 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.verify-reinstall.log"
 docker exec "$CONTAINER" grep -Eq '^[[:space:]]*tablet-2[[:space:]]*=' "$CONFIG_FILE"
+echo "::endgroup::"
+
+echo "::group::Enable host zapret2 and verify preserved settings"
+if [[ "$expected" == false ]]; then
+    run_installer -e ENABLE_ZAPRET2=true 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.zapret2.log"
+    verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.zapret2.log"
+    verify_install true
+fi
+docker exec -e INSTALLER_E2E=1 "$CONTAINER" bash /workspace/test/installer-e2e/zapret2.sh "$BASE_IMAGE"
+run_installer -e ENABLE_ZAPRET2=false 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.zapret2-off.log"
+verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.zapret2-off.log"
+verify_install
+docker exec "$CONTAINER" python3 -I "$INSTALL_DIR/setup_zapret2.py" --remove
+docker exec "$CONTAINER" test ! -e /usr/local/lib/mtproto-zapret2
+test "$(docker exec "$CONTAINER" sha256sum "$CONFIG_FILE" | awk '{print $1}')" = "$before_hash"
 echo "::endgroup::"
 
 echo "Installer E2E passed on ${BASE_IMAGE}"

@@ -59,6 +59,13 @@ ok()    { echo -e "${GREEN}✓${RESET} $*"; }
 warn()  { echo -e "${RED}⚠${RESET} $*"; }
 fail()  { echo -e "${RED}✗${RESET} $*" >&2; exit 1; }
 
+if [[ -v ENABLE_ZAPRET2 && "$ENABLE_ZAPRET2" != true && "$ENABLE_ZAPRET2" != false ]]; then
+    fail "ENABLE_ZAPRET2 must be true or false"
+fi
+if [[ "${ENABLE_ZAPRET2:-}" == true || -e /etc/systemd/system/mtproto-zapret2.service ]]; then
+    fail "The tunnel bypasses host OUTPUT. Remove zapret2 first with python3 -I $INSTALL_DIR/setup_zapret2.py --remove"
+fi
+
 is_true() {
     case "${1,,}" in
         1|true|yes|on) return 0 ;;

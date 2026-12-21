@@ -37,9 +37,8 @@ COPY --from=docker_dist /usr/local/bin/ /usr/local/bin/
 COPY --from=docker_dist /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 COPY docker.service /etc/systemd/system/docker.service
 COPY fake-certbot /usr/local/bin/certbot
-COPY fake-nfqws /opt/zapret/nfq/nfqws
 
-RUN chmod 0755 /usr/local/bin/certbot /opt/zapret/nfq/nfqws \
+RUN chmod 0755 /usr/local/bin/certbot \
     && docker compose version \
     && dockerd --version
 

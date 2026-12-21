@@ -19,6 +19,7 @@
 #   WEB_BASE_PATH=<canonical path>|none  # omitted: generate on first enable, preserve on update
 #   ENABLE_TCPMSS=true|false
 #   ENABLE_SYNFIX=true|false
+#   ENABLE_ZAPRET2=true|false  # optional host service, off on fresh installs
 #   SYNFIX_RATE=30/minute
 #   SYNFIX_BURST=1
 #   SYNFIX_ACTION=drop|reject|icmp-host-unreachable
@@ -60,7 +61,6 @@ SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 MASKING_OK=false
 TCPMSS_OK=false
 SYNFIX_OK=false
-NFQWS_OK=false
 AUTO_SELECTED_CPU_IMAGE=false
 
 RED='\033[0;31m'
@@ -267,12 +267,20 @@ install_packages() {
 
 fetch_helper_scripts() {
     info "Fetching deployment helper scripts..."
-    local file
-    for file in setup_masking.sh setup_web.sh web_link.sh add_user.sh setup_nfqws.sh setup_synfix.sh setup_mask_monitor.sh ipv6-hop.sh update_dns.sh; do
+    local file temporary
+    for file in setup_masking.sh setup_web.sh web_link.sh add_user.sh setup_synfix.sh setup_mask_monitor.sh ipv6-hop.sh update_dns.sh; do
         curl -fsSL "${REPO_RAW_URL}/deploy/${file}" -o "${INSTALL_DIR}/${file}" \
             || fail "Failed to download deploy/${file}"
         chmod 0755 "${INSTALL_DIR}/${file}"
     done
+    # Keep the existing management command usable if an update is interrupted.
+    temporary="$(mktemp "${INSTALL_DIR}/.setup_zapret2.XXXXXX")"
+    if ! curl -fsSL "${REPO_RAW_URL}/deploy/setup_zapret2.py" -o "$temporary" || [[ ! -s "$temporary" ]]; then
+        rm -f -- "$temporary"
+        fail "Failed to download deploy/setup_zapret2.py"
+    fi
+    chmod 0755 "$temporary"
+    mv -fT -- "$temporary" "${INSTALL_DIR}/setup_zapret2.py"
     curl -fsSL "${REPO_RAW_URL}/deploy/capture_template.py" -o "${INSTALL_DIR}/capture_template.py" \
         || true
     curl -fsSL "${REPO_RAW_URL}/deploy/web_probe.py" -o "${INSTALL_DIR}/web_probe.py" \
@@ -581,7 +589,7 @@ EOF
     fi
 }
 
-setup_masking_and_desync() {
+setup_masking_and_synfix() {
     refresh_config_vars
 
     if is_true "$ENABLE_MASKING"; then
@@ -607,13 +615,6 @@ setup_masking_and_desync() {
         fi
     else
         info "Skipping inbound SYN pacing (set ENABLE_SYNFIX=true to install)"
-    fi
-
-    info "Setting up zapret nfqws TCP desync..."
-    if bash "${INSTALL_DIR}/setup_nfqws.sh" < /dev/null; then
-        NFQWS_OK=true
-    else
-        warn "nfqws setup failed"
     fi
 }
 
@@ -754,14 +755,12 @@ print_summary() {
     else
         echo -e "  ${DIM}o Split-TLS (disabled; set [censorship].desync=true to enable)${RESET}"
     fi
-    if $NFQWS_OK; then
-        echo -e "  ${GREEN}+${RESET} TCP Desync nfqws"
-    else
-        echo -e "  ${RED}!${RESET} TCP Desync nfqws"
-    fi
 }
 
 [[ $EUID -eq 0 ]] || fail "Run as root"
+if [[ -v ENABLE_ZAPRET2 && "$ENABLE_ZAPRET2" != true && "$ENABLE_ZAPRET2" != false ]]; then
+    fail "ENABLE_ZAPRET2 must be true or false"
+fi
 
 declare -a COMPOSE
 
@@ -792,7 +791,7 @@ fi
 
 apply_firewall_and_tcpmss
 setup_ipv6_hopping
-setup_masking_and_desync
+setup_masking_and_synfix
 setup_web_proxy
 
 info "Starting/reloading mtproto-proxy Docker Compose service"
@@ -808,3 +807,6 @@ fi
 
 validate_masking
 print_summary
+
+python3 -I "$INSTALL_DIR/setup_zapret2.py" < /dev/null \
+    || fail "Proxy started, but optional zapret2 setup failed"

@@ -9,6 +9,7 @@
 #   DATAPLANE_SAFETY=true  # safe + PIE; default false uses fast + PIE
 #   ENABLE_TCPMSS=true  # optional legacy fallback: force tiny MSS ClientHello fragmentation
 #   ENABLE_SYNFIX=true   # install inbound SYN pacing rules for filtered routes
+#   ENABLE_ZAPRET2=true|false  # optional host service, off on fresh installs
 #   SYNFIX_RATE=30/minute
 #   SYNFIX_BURST=1
 #   SYNFIX_ACTION=drop   # drop (default), reject (tcp-reset), or icmp-host-unreachable
@@ -221,6 +222,12 @@ get_first_user_secret() {
 
 # ── Check root ──────────────────────────────────────────────
 [[ $EUID -eq 0 ]] || fail "Run as root: sudo bash install.sh"
+if [[ -v ENABLE_ZAPRET2 && "$ENABLE_ZAPRET2" != true && "$ENABLE_ZAPRET2" != false ]]; then
+    fail "ENABLE_ZAPRET2 must be true or false"
+fi
+if [[ "${ENABLE_ZAPRET2:-}" == true && "$FORCE_SERVICE_UPDATE" != 1 ]] && is_tunnel_service_unit "$SERVICE_FILE"; then
+    fail "zapret2 requires a host-network proxy and cannot be used with the AmneziaWG tunnel"
+fi
 
 # ── Packages & Dependencies ──────────────────────────────────
 # NOTE: All apt-get calls use < /dev/null to prevent dpkg hooks from
@@ -275,6 +282,7 @@ install -o root -g root -m 0755 zig-out/bin/mtproto-proxy "$INSTALL_DIR/mtproto-
 cp "$TMPBUILD/deploy"/*.sh "$INSTALL_DIR/"
 cp "$TMPBUILD/deploy/capture_template.py" "$INSTALL_DIR/"
 cp "$TMPBUILD/deploy/web_probe.py" "$INSTALL_DIR/"
+install -o root -g root -m 0755 "$TMPBUILD/deploy/setup_zapret2.py" "$INSTALL_DIR/setup_zapret2.py"
 mkdir -p "$INSTALL_DIR/monitor/static"
 cp "$TMPBUILD/deploy/monitor/install.sh" "$INSTALL_DIR/monitor/"
 cp "$TMPBUILD/deploy/monitor/server.py" "$INSTALL_DIR/monitor/"
@@ -440,13 +448,12 @@ else
     info "Skipping IPv6 hopping setup (CF_TOKEN and CF_ZONE not set)"
 fi
 
-# ── OS-Level DPI Evasion (Zero-RTT Masking & Zapret) ────────
+# ── Self-domain masking and SYN pacing ─────────────────────
 # These are optional hardening steps — failures must NOT prevent
 # the final banner from being displayed.
 
 MASKING_OK=false
 SYNFIX_OK=false
-NFQWS_OK=false
 
 info "Setting up Self-domain Caddy Masking (zero-RTT)..."
 if MASK_DOMAIN="$TLS_DOMAIN" bash "$TMPBUILD/deploy/setup_masking.sh" "$TLS_DOMAIN" < /dev/null; then
@@ -466,18 +473,11 @@ else
     info "Skipping inbound SYN pacing (set ENABLE_SYNFIX=true to install)"
 fi
 
-info "Setting up zapret nfqws TCP desync..."
-if bash "$TMPBUILD/deploy/setup_nfqws.sh" < /dev/null 2>&1; then
-    NFQWS_OK=true
-else
-    warn "nfqws setup failed (non-critical, proxy still works)"
-fi
-
 # setup_masking.sh rewrites config.toml via awk+mv as root. Restore only the
 # service config's intended ownership without exposing optional credentials.
 secure_runtime_files
 
-# Restart proxy to apply Mask Port and NFQUEUE capabilities
+# Restart the proxy with the updated masking configuration.
 if systemctl restart "$SERVICE_NAME"; then
     if systemctl is-active --quiet "$SERVICE_NAME"; then
         ok "Proxy restarted"
@@ -553,6 +553,7 @@ else
 fi
 
 # ── Cleanup ─────────────────────────────────────────────────
+cd "$INSTALL_DIR"
 rm -rf "$TMPBUILD"
 
 # ── Print connection info ───────────────────────────────────
@@ -633,11 +634,10 @@ echo -e "  ${GREEN}✓${RESET} Self-domain Caddy Masking (PQ 404 backend)"
 else
 echo -e "  ${RED}✗${RESET} Self-domain Caddy Masking (setup failed)"
 fi
+if is_true "$(get_config_value "$INSTALL_DIR/config.toml" "censorship" "desync" "false")"; then
 echo -e "  ${GREEN}✓${RESET} Split-TLS (1-byte TLS Record chunking)"
-if $NFQWS_OK; then
-echo -e "  ${GREEN}✓${RESET} TCP Desync nfqws (Zapret OS fragmentation)"
 else
-echo -e "  ${RED}✗${RESET} TCP Desync nfqws (setup failed)"
+echo -e "  ${DIM}○ Split-TLS (disabled; set [censorship].desync=true to enable)${RESET}"
 fi
 if [[ -f /etc/cron.d/mtproto-ipv6 ]]; then
 echo -e "  ${GREEN}✓${RESET} IPv6 auto-hopping every 5 min"
@@ -645,3 +645,6 @@ else
 echo -e "  ${DIM}○ IPv6 auto-hopping (set CF_TOKEN + CF_ZONE + IPV6_PREFIX to enable)${RESET}"
 fi
 echo ""
+
+python3 -I "$INSTALL_DIR/setup_zapret2.py" < /dev/null \
+    || fail "Proxy started, but optional zapret2 setup failed"

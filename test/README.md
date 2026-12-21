@@ -9,9 +9,9 @@ decrypted intermediate frame in each direction, including across TLS records.
 ## Docker Compose installer E2E
 
 `installer-e2e/run.sh` boots a privileged, isolated systemd container with its
-own Docker daemon, runs the real Docker Compose installer twice, and verifies
+own Docker daemon, exercises the real Docker Compose installer and verifies
 the generated config, Caddy-only topology, WEB relay, service health, HTTPS
-masking, SYN pacing, NFQUEUE loopback exclusions, persisted boot rules, and
+masking, SYN pacing, optional zapret2, persisted SYNFIX rules, and
 reinstall idempotency.
 GitHub Actions runs the scenario on Debian 12/13 and Ubuntu 24.04/26.04.
 
@@ -20,10 +20,24 @@ The Docker engine, CLI and Compose plugin are copied from the official
 this tooling image weekly; host distributions are selected separately by the
 CI matrix or `MTPROTO_INSTALLER_E2E_IMAGE`.
 
-The test uses a local short-lived certificate issuer and a sleeping `nfqws`
-stand-in so it does not depend on public DNS, Let's Encrypt, or a source build
-of zapret. Caddy, the proxy image, Docker Compose, systemd, and iptables remain
-real. CI builds the proxy image once per workflow run and passes the same image
+The local short-lived certificate issuer replaces public ACME. Caddy, the proxy,
+Compose, systemd, iptables and zapret2 are real. The matrix covers fresh installs
+with omitted, false and true settings, invalid input in both installers, preserved
+enablement, reloads and removal. Enabled runs need GitHub release access, kernel
+NFQUEUE, nftables with `@ih`, IPv6 and permission to create network namespaces.
+`zapret2.sh` checks IPv4 masking and IPv6 WEB HTTPS from a separate client,
+queue counters and marked output segments. It exercises loopback and unrelated
+traffic, a failed download, crashes, resource conflicts and recovery.
+`test_zapret2.py` covers metadata, archives, rollback and ownership offline.
+These checks do not measure results on a filtered network.
+
+For performance comparisons, use an isolated host and identical external
+clients, paths and concurrency with the service off and on. Record handshake
+latency percentiles, successful connections, throughput, system calls, CPU,
+resident memory, queue drops and retransmissions. Separate handshake churn
+from long transfers and measure Split-TLS independently.
+
+CI builds the proxy image once per workflow run and passes the same image
 artifact to all four distribution jobs. Its revision label must match each job's
 checkout; a missing image or mismatch fails without a published-image fallback.
 The standalone script still builds locally unless explicitly given

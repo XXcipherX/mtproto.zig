@@ -47,7 +47,7 @@ Disguises Telegram traffic as standard TLS 1.3 HTTPS to bypass network censorshi
 | **Promotion** | Tag Support | Optional promotion tag for sponsored proxy channel registration, carried only through MiddleProxy `RPC_PROXY_REQ` |
 | **IPv6 Hopping** | DPI Evasion | Rotates IPv6 from a routed /64 and updates Cloudflare AAAA records; installers schedule a hop every 5 minutes, while `--auto` provides foreground ban-detection mode |
 | **Optional TCPMSS=88** | Legacy DPI fallback | Disabled by default; can force tiny ClientHello fragmentation on external traffic when explicitly enabled; loopback is always excluded |
-| **TCP Desync** | DPI Evasion | Integrated `zapret` (`nfqws`) OS-level desynchronization (fake packets + TTL spoofing); NFQUEUE queue-bypass preserves traffic while `nfqws` restarts, and loopback never enters the queue |
+| **Server-side TCP segmentation** | Optional host feature | [zapret2](#optional-host-zapret2) can split external TLS ServerHello responses independently of built-in Split-TLS. Disabled by default |
 | **Split-TLS** | DPI Evasion | Opt-in `desync=true` (default `false`) splits fake `ServerHello` into `1 byte + short pause + rest`; `TCP_NODELAY` is set before handshake processing to prevent Nagle buffering of the small write |
 | **Zero-RTT** | DPI Evasion | Local self-domain Caddy 404 masking (`127.0.0.1:8443`, with tunnel netns auto-routing and PQ TLS groups) to defeat active probing timing analysis |
 | **0 deps** | Stdlib Only | No third-party Zig packages (proxy core uses Zig standard library only) |
@@ -304,9 +304,9 @@ checked-out commit, publishes it only to a registry inside the isolated test hos
 and verifies that both installed proxy containers run that exact image ID. This
 prevents a green installer result from actually exercising an older published
 `latest` image. Source, build, entrypoint, and image-definition changes therefore
-also trigger the installer matrix. It also requires SYNFIX/NFQUEUE rules to be
-saved and `netfilter-persistent` to be enabled, so a live-only firewall setup
-cannot pass as a complete installation.
+also trigger the installer matrix. It verifies SYNFIX persistence and tests the
+optional zapret2 service with real IPv4 and IPv6 clients in a network namespace.
+Its NFQUEUE rules live only for the lifetime of the service.
 
 `zig build test` runs the tests reachable from `src/main.zig` plus `src/bench.zig`. A normal `zig build` installs only `mtproto-proxy`; benchmark execution remains explicit through `bench`/`soak`, and `zig build install-bench` installs `mtproto-bench` when a standalone benchmark binary is needed.
 MiddleProxy regression coverage compares coalesced input with bytewise, CBC-boundary,
@@ -493,11 +493,11 @@ docker run --rm \
 
 If your config sets `server.port = 8443`, publish `-p 8443:8443` instead.
 
-OS-level mitigations from `deploy/` (iptables `nfqws`, optional `TCPMSS`, etc.) are **not** applied inside the container; only the proxy binary runs there.
+The image runs the proxy only. Host features such as zapret2 and TCPMSS require host deployment. Setting `ENABLE_ZAPRET2` inside a container has no effect.
 
 ### Docker Compose install
 
-For VPS installs from a prebuilt image, use the Docker Compose installer. It mirrors the one-line source installer for host-level setup: creates `/opt/mtproto-proxy/config.toml`, writes `/opt/mtproto-proxy/compose.yml`, installs a `mtproto-proxy.service` Docker Compose wrapper, configures self-domain Caddy masking as a Compose service, removes legacy TCPMSS unless explicitly enabled, optionally installs inbound SYN pacing, installs nfqws, pulls the images, starts the proxy and Caddy containers, and prints the `tg://` link:
+The VPS installer creates `config.toml` and `compose.yml` under `/opt/mtproto-proxy`, installs the `mtproto-proxy.service` wrapper, configures Caddy masking, pulls and starts the containers, and prints the `tg://` link. It supports the same optional host features as the source installer.
 
 ```bash
 curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/install_docker_compose.sh \
@@ -522,6 +522,7 @@ Useful environment variables:
 | `WEB_ONLY` | `false` | With `ENABLE_WEB=true`, mask all direct MTProto clients and serve only the trusted WEB relay; an existing value is preserved when omitted |
 | `ENABLE_TCPMSS` | `false` | Enable legacy `TCPMSS=88` ClientHello fragmentation fallback for external traffic; disabled by default with PQ-capable Caddy masking |
 | `ENABLE_SYNFIX` | `false` | Install inbound SYN pacing rules for external Android/Desktop routes that need it; loopback is excluded |
+| `ENABLE_ZAPRET2` | `false` | Install or update [host zapret2](#optional-host-zapret2) with `true`. Explicit `false` removes it. Omit to preserve the choice |
 | `SYNFIX_RATE` | `30/minute` | Per-source SYN rate for non-iOS-like fingerprints |
 | `SYNFIX_BURST` | `1` | Per-source SYN burst for non-iOS-like fingerprints |
 | `SYNFIX_ACTION` | `drop` | Over-limit SYN action: `drop` is quiet, `reject` sends TCP reset, `icmp-host-unreachable` fails the attempt immediately without an RST |
@@ -605,7 +606,7 @@ Telegram WEB client ─▶ mtproto-proxy :443 ─▶ Caddy :8444
                                                                   └─ MTProto streams ─▶ mtproto-proxy :443 ─▶ Telegram
 ```
 
-The deployment uses the existing `mtproto-mask-caddy` instance only. Caddy's built-in PROXY-protocol listener wrapper preserves the real browser address across the proxy-to-Caddy hop; the relay then prefixes every backend MTProto stream with PROXY v2. Only the source identifies the client. The destination is advisory and may reflect an earlier candidate after a retry or a same-family placeholder. No additional public port is opened: Caddy `8444` and relay `8081` remain local. Both local Caddy TLS listeners are restricted to HTTP/1.1 and HTTP/2 so responses do not advertise unreachable public HTTP/3 endpoints on UDP `8443` or `8444`. Host SYN pacing, NFQUEUE desync, and optional TCPMSS rules explicitly exclude loopback, so internal WEB streams never consume external-client limits or DPI processing.
+The deployment uses the existing `mtproto-mask-caddy` instance only. Caddy's built-in PROXY-protocol listener wrapper preserves the real browser address across the proxy-to-Caddy hop; the relay then prefixes every backend MTProto stream with PROXY v2. Only the source identifies the client. The destination is advisory and may reflect an earlier candidate after a retry or a same-family placeholder. No additional public port is opened: Caddy `8444` and relay `8081` remain local. Both local Caddy TLS listeners are restricted to HTTP/1.1 and HTTP/2 so responses do not advertise unreachable public HTTP/3 endpoints on UDP `8443` or `8444`. Host SYN pacing, optional zapret2, and TCPMSS rules explicitly exclude loopback, so internal WEB streams never consume external-client limits or DPI processing.
 
 The relay requires a single nonempty `Host` for HTTP/1.1. A `close` option on any `Connection` line disables reuse and WebSocket upgrade.
 
@@ -845,9 +846,9 @@ This will:
 7. Optionally install inbound SYN pacing for Android/Desktop handshake stability (`ENABLE_SYNFIX=true`)
 8. Install **IPv6 hop script** when `CF_TOKEN`+`CF_ZONE`+`IPV6_PREFIX` are provided
 9. Set up self-domain Caddy 404 masking on `127.0.0.1:8443`, including Let's Encrypt on TCP/80, X25519MLKEM768 TLS groups, and the masking health timer
-10. Attempt OS-level `zapret` / `nfqws` TCP desync setup
-11. Refresh optional monitor files if `proxy-monitor` already exists
-12. Print a ready-to-use `tg://` connection link when `[access.users]` contains a valid 32-hex secret
+10. Refresh optional monitor files if `proxy-monitor` already exists
+11. Print a ready-to-use `tg://` connection link when `[access.users]` contains a valid 32-hex secret
+12. Apply the [optional host zapret2](#optional-host-zapret2) setting after the proxy starts
 
 To install or update in the optional hardened `safe` + PIE mode, pass the
 build setting to the installer:
@@ -867,7 +868,68 @@ curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/in
 
 The SYN pacing default is `SYNFIX_RATE=30/minute SYNFIX_BURST=1 SYNFIX_ACTION=drop`. This keeps excess Android/Desktop retry bursts quiet instead of feeding immediate tcp-reset retries. Use `SYNFIX_ACTION=reject` only when you intentionally want fast reset feedback. `SYNFIX_ACTION=icmp-host-unreachable` immediately rejects excess attempts without encouraging the same TCP-reset retry loop; it can be paired with a cautiously higher rate such as `54/minute` when filtered Android/Desktop routes need faster primary and media connections. The INPUT jump excludes `lo`, so WEB relay backend connections never share the `127.0.0.1` hashlimit bucket. Installers persist SYNFIX and optional TCPMSS iptables state with `netfilter-persistent` so it is restored after reboot.
 
-Legacy `TCPMSS=88` ClientHello fragmentation is disabled by default for PQ-capable Caddy masking setups. Re-enable it only as an explicit fallback with `ENABLE_TCPMSS=true`. TCPMSS and nfqws rules use `! -o lo`; rerunning either installer removes the older loopback-inclusive spelling before applying the corrected rule.
+Legacy `TCPMSS=88` ClientHello fragmentation is disabled by default for PQ-capable Caddy masking setups. Re-enable it only as an explicit fallback with `ENABLE_TCPMSS=true`. Both installers exclude loopback and remove the older loopback-inclusive TCPMSS rule.
+
+### Optional host zapret2
+
+Fresh installs default to **off**. Both installers ship a management helper.
+When off, setup downloads no zapret2 release, installs no extra packages and
+adds no service, queue or rules. Only lowercase `true` and `false` are valid.
+On updates, omitting `ENABLE_ZAPRET2` preserves the service's enabled state.
+The installers do not migrate or remove a previous `nfqws-mtproto` installation.
+Resolve that conflict separately before enabling zapret2.
+
+To opt in on a fresh host, choose one of these commands. Omit
+`ENABLE_ZAPRET2=true` for a standard installation.
+
+```bash
+curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/install.sh \
+  | sudo env MASK_DOMAIN=proxy.example.com ENABLE_ZAPRET2=true bash
+curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/install_docker_compose.sh \
+  | sudo env TLS_DOMAIN=proxy.example.com ENABLE_ZAPRET2=true bash
+```
+
+`make deploy SERVER=host ENABLE_ZAPRET2=true` also applies the setting on the
+server. Manage the component independently on the host without reinstalling or
+restarting the proxy. Use your installation directory if it differs.
+
+```bash
+cd /opt/mtproto-proxy
+sudo env ENABLE_ZAPRET2=true python3 -I setup_zapret2.py    # install or update
+sudo python3 -I setup_zapret2.py --status
+sudo journalctl -u mtproto-zapret2 -n 50
+sudo env ENABLE_ZAPRET2=false python3 -I setup_zapret2.py   # remove, same as --remove
+```
+
+Each enabled setup queries the [latest stable GitHub release](https://github.com/bol-van/zapret2/releases/latest).
+It checks the official Linux archive against GitHub's SHA-256 before selecting
+`nfqws2` and two Lua files. This trusts the upstream release and GitHub metadata.
+The tag and digest appear in `--status` and the systemd unit. An unchanged
+release reuses verified files. Service restarts never check for updates.
+Failed downloads leave the previous version in place. Setup tries to restore
+the previous unit if activation fails and exits nonzero. The proxy runs
+independently. Removal leaves shared system packages and the helper installed.
+
+Requires a Debian/Ubuntu systemd host (x86_64 or aarch64), the initial user
+namespace, a host-network proxy, kernel NFQUEUE and nftables with `@ih` support.
+Setup installs `nftables` if missing. Reserve `inet mtproto_zapret2`, queue
+`45219` and mark bit `0x40000000`. The AmneziaWG namespace and bridged containers
+bypass this host output path. Remove the component before switching to the tunnel.
+Rerun the helper after changing the proxy port or reloading a firewall that
+flushes the ruleset.
+
+The service queues external TCP replies on the verified proxy port and socket
+UID for SYN+ACK tracking and possible TLS ServerHello processing. It excludes
+loopback, UDP and marked reinjections. The server profile attempts one split
+after the first byte. Public masking and WEB/WEB-only HTTPS share that port and
+can also match. Built-in `[censorship].desync` is independent. A ServerHello
+already split across packets may skip this profile.
+
+`--status` checks the listener, queue owner and rules. Compare counters before
+and after an external connection. Matches alone do not prove segmentation or
+improved reachability. Queue bypass covers an absent consumer. An overloaded
+or stalled consumer can still add latency or lose packets. Keep this feature
+off unless measurements on your route justify it.
 
 ### Self-Domain 404 Masking
 
@@ -1411,7 +1473,7 @@ Ordinary masking/probe relays have a default absolute lifetime of 300 seconds fr
 
 The default `fake_cert_size = 0` uses one size for every connection and both classical/PQ responses during that process's lifetime; a restart can choose another size. AppData contents remain freshly randomized per response. The `2400..3600` range is a fallback sizing heuristic. Set an explicit size if you have a measured masking-backend profile; the fallback alone does not establish a profile match or anti-DPI effectiveness.
 
-Built-in Split-TLS is opt-in: set `[censorship].desync = true` to split fake `ServerHello` with the configured delay and jitter (3–5 ms with default timing). Source/Compose installers and the Docker entrypoint omit this key, so their generated configs use the `false` default. Existing configs explicitly setting `true` continue to opt in after an upgrade. The Compose install summary reads this config setting and reports Split-TLS as enabled or disabled, using `false` when the key is absent. This setting is independent of the deployment's OS-level `zapret`/`nfqws` configuration.
+Built-in Split-TLS is opt-in: set `[censorship].desync = true` to split fake `ServerHello` with the configured delay and jitter (3–5 ms with default timing). Source/Compose installers and the Docker entrypoint omit this key, so their generated configs use the `false` default. Existing configs explicitly setting `true` continue to opt in after an upgrade. Both installers read this setting for the Split-TLS summary. Host zapret2 is configured separately.
 
 > **Operational note** &nbsp; High-churn mobile networks can produce many normal disconnects (`ConnectionResetByPeer`/`EndOfStream`). In release builds these are logged at debug level to keep production logs signal-focused.
 
@@ -1477,15 +1539,16 @@ keeps the existing buffer and does not interrupt relay output.
 
 ## &nbsp; Troubleshooting ("Updating...")
 
-Deployment firewall rules are restored by `netfilter-persistent`. The installers
-and SYNFIX/NFQUEUE helpers preserve the previous saved rules if a new snapshot
+`netfilter-persistent` restores SYNFIX and TCPMSS. The installers
+and SYNFIX helper preserve the previous saved rules if a new snapshot
 fails, and report persistence errors instead of silently claiming success.
 They tolerate the brief systemd manager restart that can follow package updates
 before treating boot-service enablement as failed.
 An error does not roll back live rules: resolve it and rerun setup before rebooting.
 Standalone SYNFIX setup requires the `iptables-persistent` and
 `netfilter-persistent` packages. TCPMSS remains opt-in; loopback traffic remains
-excluded from SYNFIX, NFQUEUE, and TCPMSS.
+excluded from SYNFIX, zapret2 and TCPMSS. The zapret2 service manages its
+own volatile nftables table outside these snapshots.
 
 If your Telegram app is stuck on "Updating...", your provider or network is dropping the connection.
 
