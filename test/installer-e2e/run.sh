@@ -450,6 +450,13 @@ for installer in install.sh install_docker_compose.sh setup_tunnel.sh; do
         docker exec "$CONTAINER" test ! -e "$CONFIG_FILE"
     done
 done
+# The registry already owns loopback TCP/5000. No config may be published.
+if result="$(run_installer -e WEB_PORT=5000 2>&1)"; then
+    echo "installer accepted a busy local relay port" >&2
+    exit 1
+fi
+[[ "$result" == *"TCP/5000 already in use"* ]]
+docker exec "$CONTAINER" test ! -e "$CONFIG_FILE"
 first=()
 expected=false
 case "$BASE_IMAGE" in
@@ -470,6 +477,15 @@ echo "::endgroup::"
 
 echo "::group::Idempotent reinstall"
 before_hash="$(docker exec "$CONTAINER" sha256sum "$CONFIG_FILE" | awk '{print $1}')"
+if result="$(run_installer -e WEB_PORT=5000 2>&1)"; then
+    echo "reinstall accepted a busy local relay port" >&2
+    exit 1
+fi
+if [[ "$result" != *"TCP/5000 already in use"* ]]; then
+    printf '%s\n' "$result" >&2
+    docker exec "$CONTAINER" ss -ltnp >&2
+    exit 1
+fi
 run_installer 2>&1 | tee "$LOG_DIR/${SAFE_IMAGE}.reinstall.log"
 verify_installer_log "$LOG_DIR/${SAFE_IMAGE}.reinstall.log"
 after_hash="$(docker exec "$CONTAINER" sha256sum "$CONFIG_FILE" | awk '{print $1}')"

@@ -208,7 +208,7 @@ docker_install() {
 install_packages() {
     info "Installing Docker and required tools..."
     apt-get update -qq < /dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl openssl iptables util-linux xxd jq git python3 < /dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl openssl iptables iproute2 util-linux xxd jq git python3 < /dev/null
 
     if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
         info "Installing Docker Engine and Compose plugin from get.docker.com..."
@@ -460,6 +460,49 @@ refresh_config_vars() {
     SECRET="$(get_first_user_secret "$CONFIG_FILE")"
 }
 
+check_listener_ports() {
+    local service port pid line sockets owner main_pid container_pid seen=,
+    local -a containers=()
+    local -a ports=("$PORT")
+    if is_true "$ENABLE_MASKING"; then ports+=(80 "$MASK_PORT"); fi
+    if is_true "$ENABLE_WEB"; then ports+=("${WEB_PORT:-8081}" "${WEB_TLS_PORT:-8444}"); fi
+    main_pid="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+    for service in mtproto-proxy mtproto-mask-caddy mtproto-web-relay; do
+        if owner="$(docker container inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$service" 2>/dev/null)"; then
+            [[ "$owner" == "$INSTALL_DIR|$service" ]] || fail "Unmanaged container: $service"
+            container_pid="$(docker inspect -f '{{.State.Pid}}' "$service")"
+            if [[ "$container_pid" =~ ^[1-9][0-9]*$ ]]; then
+                containers+=("$container_pid")
+            fi
+        fi
+    done
+    for port in "${ports[@]}"; do
+        [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail "Invalid TCP port: $port"
+        [[ "$seen" != *",$port,"* ]] || fail "Duplicate TCP port: $port"
+        seen+="$port,"
+        sockets="$(ss -H -ltnp "sport = :$port")" || fail "Cannot inspect TCP/$port"
+        while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            [[ "$line" == *pid=* ]] || fail "Unknown owner of TCP/$port"
+            while [[ "$line" =~ pid=([0-9]+) ]]; do
+                pid="${BASH_REMATCH[1]}"
+                line="${line#*pid=$pid}"
+                [[ "$pid" == "$main_pid" ]] && continue
+                # A worker can own the socket. Match the private PID namespace
+                # of a verified Compose container even under nested Docker.
+                for container_pid in "${containers[@]}"; do
+                    if [[ "$pid" == "$container_pid" ]] ||
+                       [[ /proc/$pid/ns/pid -ef /proc/$container_pid/ns/pid &&
+                          ! /proc/$pid/ns/pid -ef /proc/1/ns/pid ]]; then
+                        continue 2
+                    fi
+                done
+                fail "TCP/$port already in use (PID $pid)"
+            done
+        done <<< "$sockets"
+    done
+}
+
 apply_firewall_and_tcpmss() {
     refresh_config_vars
     PORT="${PORT:-443}"
@@ -680,9 +723,13 @@ declare -a COMPOSE
 select_default_image
 mkdir -p "$INSTALL_DIR"
 install_packages
+if [[ -f "$CONFIG_FILE" ]]; then
+    refresh_config_vars
+    restore_existing_web_settings
+fi
+check_listener_ports
 fetch_helper_scripts
 write_config_if_missing
-restore_existing_web_settings
 write_compose_file
 stop_legacy_service
 write_compose_service
