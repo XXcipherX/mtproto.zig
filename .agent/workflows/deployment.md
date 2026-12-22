@@ -111,7 +111,7 @@ Deep CI also runs the real safe daemon smoke under Valgrind Memcheck. It deliber
 
 The third Deep CI job runs `bash test/run_fuzz.sh 1M deep-fuzz-artifacts 40m`. The wrapper exists because Zig 0.17 bounded fuzzing can leave `.zig-cache/f/crash` while returning a successful build status. It treats that file or the corresponding crash message as a failure, copies the crash input plus available fuzzer logs into a non-hidden artifact directory, and rejects a pre-existing crash instead of deleting evidence or misattributing it to a later campaign. Keep the inner 40-minute limit below the 50-minute job timeout so the artifact upload step can still run.
 
-Installer changes also require the separate `.github/workflows/installer-e2e.yml` matrix. It boots privileged Debian 12/13 and Ubuntu 24.04/26.04 systemd containers. Keep the private config, Caddy-only topology, WEB, HTTPS masking, SYNFIX persistence, `netfilter-persistent`, TCPMSS default and reinstall checks. Both proxy containers must run the checkout image from the isolated registry. Only public ACME uses a substitute. The opt-in tests require the real GitHub zapret2 release, NFQUEUE and IPv4/IPv6 network namespaces. See `test/README.md` for coverage and dependencies.
+Installer changes also require the separate `.github/workflows/installer-e2e.yml` matrix. It boots privileged Debian 12/13 and Ubuntu 24.04/26.04 systemd containers. Keep the private config, Caddy-only topology, WEB, HTTPS masking, SYNFIX persistence, scoped firewall restoration, TCPMSS default and reinstall checks. Both proxy containers must run the checkout image from the isolated registry. Only public ACME uses a substitute. The opt-in tests require the real GitHub zapret2 release, NFQUEUE and IPv4/IPv6 network namespaces. See `test/README.md` for coverage and dependencies.
 
 ```bash
 MTPROTO_INSTALLER_E2E_IMAGE=debian:12 test/installer-e2e/run.sh
@@ -298,21 +298,10 @@ Remove the component before enabling the AmneziaWG namespace.
 
 ## One-line operator update path
 
-Firewall snapshots in the source/Compose installers and SYNFIX helper
-are written to private temporary files beside `/etc/iptables/rules.v4` or
-`rules.v6`, then renamed only after a successful nonempty dump. Failed saves
-preserve the old snapshot; required IPv4 persistence or boot-service enablement
-failure is fatal to that script, while unavailable IPv6 is reported explicitly.
-Boot-service enablement first accepts an already enabled unit and otherwise retries
-for the short systemd manager restart window that can follow package installation.
-`netfilter-persistent` remains the only boot-restoration mechanism; do not add a
-second TCPMSS service. Rule operations wait up to ten seconds for the xtables
-lock, and inserted TCPMSS rules and SYNFIX entry/mark rules are read back.
-Standalone SYNFIX setup requires `iptables-persistent`/`netfilter-persistent` to
-be installed. The main installers install these dependencies.
-These are whole-host snapshots, as before, not a firewall transaction or rollback
-of already applied live rules. Preserve all loopback exclusions and optional
-TCPMSS defaults.
+Both installers use setup_synfix.sh for scoped boot persistence. The optional
+mtproto-synfix and mtproto-tcpmss systemd units replay only owned rules.
+Do not snapshot the host firewall or change administrator persistence settings.
+Preserve loopback exclusions, xtables lock waits, rule readback and opt-in TCPMSS.
 
 ```bash
 curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/install.sh | sudo bash

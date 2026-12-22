@@ -82,48 +82,6 @@ is_true() {
     esac
 }
 
-# Keep the last boot snapshot intact if dumping the live rules fails.
-save_iptables_snapshot() {
-    local command="$1" destination="$2" temporary
-    mkdir -p /etc/iptables || return 1
-    temporary="$(mktemp "${destination}.XXXXXX")" || return 1
-    if "$command" > "$temporary" && [[ -s "$temporary" ]] && mv -f -- "$temporary" "$destination"; then
-        return 0
-    fi
-    rm -f -- "$temporary"
-    warn "Could not save $destination; previous snapshot preserved"
-    return 1
-}
-
-enable_netfilter_persistent() {
-    local attempt output=""
-    for attempt in {1..10}; do
-        if systemctl is-enabled --quiet netfilter-persistent.service 2>/dev/null; then
-            return 0
-        fi
-        if output="$(systemctl enable netfilter-persistent.service 2>&1)"; then
-            return 0
-        fi
-        if [[ "$attempt" -lt 10 ]]; then
-            sleep 1
-        fi
-    done
-    [[ -z "$output" ]] || printf '%s\n' "$output" >&2
-    fail "Cannot enable firewall restoration; verify netfilter-persistent and systemd"
-}
-
-save_ipv4_iptables() {
-    save_iptables_snapshot iptables-save /etc/iptables/rules.v4 ||
-        fail "IPv4 firewall rules are active but could not be persisted"
-    enable_netfilter_persistent
-}
-
-save_ipv6_iptables() {
-    save_iptables_snapshot ip6tables-save /etc/iptables/rules.v6 ||
-        warn "IPv6 rules were not persisted (IPv6 may be unavailable)"
-    enable_netfilter_persistent
-}
-
 bool_literal() {
     if is_true "$1"; then
         printf 'true'
@@ -250,7 +208,7 @@ docker_install() {
 install_packages() {
     info "Installing Docker and required tools..."
     apt-get update -qq < /dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl openssl iptables iptables-persistent netfilter-persistent util-linux xxd jq git python3 < /dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl openssl iptables util-linux xxd jq git python3 < /dev/null
 
     if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
         info "Installing Docker Engine and Compose plugin from get.docker.com..."
@@ -511,55 +469,10 @@ apply_firewall_and_tcpmss() {
         ok "Opened port ${PORT} in ufw"
     fi
 
-    # TCPMSS clamping is a legacy fallback. With PQ-capable Caddy masking it is
-    # disabled by default because tiny MSS can hurt media throughput. Sweep both
-    # rule spellings so an update removes the old loopback-inclusive form.
-    if command -v iptables >/dev/null 2>&1; then
-        local tcpmss_v4_removed=false
-        while iptables -w 10 -t mangle -D OUTPUT -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88 2>/dev/null; do
-            tcpmss_v4_removed=true
-        done
-        while iptables -w 10 -t mangle -D OUTPUT ! -o lo -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88 2>/dev/null; do
-            tcpmss_v4_removed=true
-        done
-        if is_true "$ENABLE_TCPMSS"; then
-            iptables -w 10 -t mangle -A OUTPUT ! -o lo -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88
-            iptables -w 10 -t mangle -C OUTPUT ! -o lo -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88
-            TCPMSS_OK=true
-            ok "TCPMSS=88 clamping applied to external IPv4 traffic (loopback excluded)"
-        elif $tcpmss_v4_removed; then
-            ok "Removed legacy IPv4 TCPMSS=88 clamping"
-        else
-            info "Skipping TCPMSS=88 clamping (set ENABLE_TCPMSS=true for legacy fallback)"
-        fi
-        save_ipv4_iptables
-    else
-        warn "iptables not found; TCPMSS cleanup skipped"
+    if is_true "$ENABLE_TCPMSS"; then
+        TCPMSS_OK=true
     fi
-
-    if command -v ip6tables >/dev/null 2>&1; then
-        local tcpmss_v6_removed=false
-        while ip6tables -w 10 -t mangle -D OUTPUT -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88 2>/dev/null; do
-            tcpmss_v6_removed=true
-        done
-        while ip6tables -w 10 -t mangle -D OUTPUT ! -o lo -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88 2>/dev/null; do
-            tcpmss_v6_removed=true
-        done
-        if is_true "$ENABLE_TCPMSS"; then
-            if ip6tables -w 10 -t mangle -A OUTPUT ! -o lo -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88 2>/dev/null; then
-                ip6tables -w 10 -t mangle -C OUTPUT ! -o lo -p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88
-                TCPMSS_OK=true
-                ok "TCPMSS=88 clamping applied to external IPv6 traffic (loopback excluded)"
-            else
-                info "IPv6 TCPMSS skipped"
-            fi
-        elif $tcpmss_v6_removed; then
-            ok "Removed legacy IPv6 TCPMSS=88 clamping"
-        else
-            info "Skipping IPv6 TCPMSS=88 clamping"
-        fi
-        save_ipv6_iptables
-    fi
+    PORT="$PORT" bash "$INSTALL_DIR/setup_synfix.sh" --tcpmss "$TCPMSS_OK"
 }
 
 setup_ipv6_hopping() {

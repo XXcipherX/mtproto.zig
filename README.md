@@ -870,7 +870,7 @@ curl -sSf https://raw.githubusercontent.com/XXcipherX/mtproto.zig/main/deploy/in
   | sudo env ENABLE_SYNFIX=true bash
 ```
 
-The SYN pacing default is `SYNFIX_RATE=30/minute SYNFIX_BURST=1 SYNFIX_ACTION=drop`. This keeps excess Android/Desktop retry bursts quiet instead of feeding immediate tcp-reset retries. Use `SYNFIX_ACTION=reject` only when you intentionally want fast reset feedback. `SYNFIX_ACTION=icmp-host-unreachable` immediately rejects excess attempts without encouraging the same TCP-reset retry loop; it can be paired with a cautiously higher rate such as `54/minute` when filtered Android/Desktop routes need faster primary and media connections. The INPUT jump excludes `lo`, so WEB relay backend connections never share the `127.0.0.1` hashlimit bucket. Installers persist SYNFIX and optional TCPMSS iptables state with `netfilter-persistent` so it is restored after reboot.
+The SYN pacing default is `SYNFIX_RATE=30/minute SYNFIX_BURST=1 SYNFIX_ACTION=drop`. This keeps excess Android/Desktop retry bursts quiet instead of feeding immediate tcp-reset retries. Use `SYNFIX_ACTION=reject` only when you intentionally want fast reset feedback. `SYNFIX_ACTION=icmp-host-unreachable` immediately rejects excess attempts without encouraging the same TCP-reset retry loop; it can be paired with a cautiously higher rate such as `54/minute` when filtered Android/Desktop routes need faster primary and media connections. The INPUT jump excludes `lo`, so WEB relay backend connections never share the `127.0.0.1` hashlimit bucket. Each enabled feature restores its own rules at boot with systemd.
 
 Legacy `TCPMSS=88` ClientHello fragmentation is disabled by default for PQ-capable Caddy masking setups. Re-enable it only as an explicit fallback with `ENABLE_TCPMSS=true`. Both installers exclude loopback and remove the older loopback-inclusive TCPMSS rule.
 
@@ -1543,16 +1543,11 @@ keeps the existing buffer and does not interrupt relay output.
 
 ## &nbsp; Troubleshooting ("Updating...")
 
-`netfilter-persistent` restores SYNFIX and TCPMSS. The installers
-and SYNFIX helper preserve the previous saved rules if a new snapshot
-fails, and report persistence errors instead of silently claiming success.
-They tolerate the brief systemd manager restart that can follow package updates
-before treating boot-service enablement as failed.
-An error does not roll back live rules: resolve it and rerun setup before rebooting.
-Standalone SYNFIX setup requires the `iptables-persistent` and
-`netfilter-persistent` packages. TCPMSS remains opt-in; loopback traffic remains
-excluded from SYNFIX, zapret2 and TCPMSS. The zapret2 service manages its
-own volatile nftables table outside these snapshots.
+The optional systemd units `mtproto-synfix` and `mtproto-tcpmss` replay only
+their own rules. Both exclude loopback. Use `setup_synfix.sh --remove` to
+remove SYN pacing and its boot unit. TCPMSS remains opt-in.
+The installers leave existing administrator firewall snapshots unchanged.
+Review any old snapshots under `/etc/iptables` before rebooting upgraded hosts.
 
 If your Telegram app is stuck on "Updating...", your provider or network is dropping the connection.
 

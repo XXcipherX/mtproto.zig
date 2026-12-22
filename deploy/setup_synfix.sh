@@ -75,9 +75,20 @@ PORT="${PORT:-443}"
 [[ $EUID -eq 0 ]] || fail "Run as root: sudo bash setup_synfix.sh"
 [[ "$PORT" =~ ^[0-9]+$ ]] || fail "Invalid PORT: ${PORT}"
 
+RESTORE=false
+MODE=synfix
 REMOVE=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --restore) RESTORE=true; shift ;;
+        --tcpmss)
+            MODE=tcpmss
+            case "$2" in
+                true) REMOVE=false ;;
+                false) REMOVE=true ;;
+                *) fail "Expected --tcpmss true or false" ;;
+            esac
+            shift 2 ;;
         --remove|--uninstall)
             REMOVE=true
             shift
@@ -124,41 +135,68 @@ remove_rules() {
     fi
 }
 
-# Keep the last boot snapshot intact if dumping the live rules fails.
-save_iptables_snapshot() {
-    local command="$1" destination="$2" temporary
-    mkdir -p /etc/iptables || return 1
-    temporary="$(mktemp "${destination}.XXXXXX")" || return 1
-    if "$command" > "$temporary" && [[ -s "$temporary" ]] && mv -f -- "$temporary" "$destination"; then
+# Replay only our own rules. Never dump a live host ruleset into boot files.
+persist_rules() {
+    $RESTORE && return 0
+    local unit="mtproto-$MODE.service" dir=/usr/local/lib/mtproto-firewall tmp
+    if $REMOVE; then
+        if [[ -f /etc/systemd/system/$unit ]]; then
+            systemctl disable "$unit"
+            rm -f "/etc/systemd/system/$unit" "$dir/$MODE" "$dir/$MODE.sh"
+            systemctl daemon-reload
+        fi
         return 0
     fi
-    rm -f -- "$temporary"
-    warn "Could not save $destination; previous snapshot preserved"
-    return 1
+    install -d -m 0700 "$dir"
+    tmp=$(mktemp "$dir/$MODE.XXXXXX")
+    install -m 0600 "${BASH_SOURCE[0]}" "$tmp"
+    mv -f "$tmp" "$dir/$MODE.sh"
+    tmp=$(mktemp "$dir/$MODE.XXXXXX")
+    {
+        printf 'export PORT=%q\n' "$PORT"
+        if [[ $MODE == synfix ]]; then
+            printf 'export SYNFIX_RATE=%q SYNFIX_BURST=%q SYNFIX_ACTION=%q\n' "$SYNFIX_RATE" "$SYNFIX_BURST" "$SYNFIX_ACTION"
+            printf 'export SYNFIX_HTABLE_SIZE=%q SYNFIX_HTABLE_EXPIRE=%q\n' "$SYNFIX_HTABLE_SIZE" "$SYNFIX_HTABLE_EXPIRE"
+            printf 'exec /bin/bash %q --restore\n' "$dir/$MODE.sh"
+        else
+            printf 'exec /bin/bash %q --restore --tcpmss true\n' "$dir/$MODE.sh"
+        fi
+    } > "$tmp"
+    mv -f "$tmp" "$dir/$MODE"
+    cat > "/etc/systemd/system/$unit" <<EOF
+[Unit]
+Description=Restore MTProto $MODE rules
+After=netfilter-persistent.service nftables.service ufw.service
+Before=mtproto-proxy.service
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $dir/$MODE
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$unit"
 }
 
-enable_netfilter_persistent() {
-    local attempt output=""
-    for attempt in {1..10}; do
-        if systemctl is-enabled --quiet netfilter-persistent.service 2>/dev/null; then
-            return 0
+if [[ $MODE == tcpmss ]]; then
+    command -v iptables >/dev/null || fail "iptables not found"
+    match=(-p tcp --sport "$PORT" --tcp-flags SYN,ACK SYN,ACK -j TCPMSS --set-mss 88)
+    for tool in iptables ip6tables; do
+        if [[ $tool == ip6tables ]] && ! ip6tables -w 10 -t mangle -S OUTPUT >/dev/null 2>&1; then
+            warn "IPv6 mangle unavailable"
+            continue
         fi
-        if output="$(systemctl enable netfilter-persistent.service 2>&1)"; then
-            return 0
-        fi
-        if [[ "$attempt" -lt 10 ]]; then
-            sleep 1
+        while "$tool" -w 10 -t mangle -D OUTPUT "${match[@]}" 2>/dev/null; do :; done
+        while "$tool" -w 10 -t mangle -D OUTPUT ! -o lo "${match[@]}" 2>/dev/null; do :; done
+        if ! $REMOVE; then
+            "$tool" -w 10 -t mangle -A OUTPUT ! -o lo "${match[@]}"
+            "$tool" -w 10 -t mangle -C OUTPUT ! -o lo "${match[@]}"
         fi
     done
-    [[ -z "$output" ]] || printf '%s\n' "$output" >&2
-    fail "Cannot enable firewall restoration; verify netfilter-persistent and systemd"
-}
-
-persist_rules() {
-    save_iptables_snapshot iptables-save /etc/iptables/rules.v4 ||
-        fail "IPv4 firewall changes could not be persisted"
-    enable_netfilter_persistent
-}
+    persist_rules
+    exit 0
+fi
 
 if $REMOVE; then
     info "Removing MTProto SYN fix rules for port ${PORT}..."

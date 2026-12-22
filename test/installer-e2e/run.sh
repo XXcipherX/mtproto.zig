@@ -182,7 +182,13 @@ docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" config >/dev/null
 for service in docker mtproto-proxy mtproto-mask-health.timer; do
     systemctl is-active --quiet "$service"
 done
-systemctl is-enabled --quiet netfilter-persistent.service
+systemctl is-enabled --quiet mtproto-synfix.service
+iptables -N FOREIGN_TEST
+iptables -F MTPR_SYNFIX
+systemctl restart mtproto-synfix.service
+iptables -S FOREIGN_TEST >/dev/null
+iptables -X FOREIGN_TEST
+iptables -S MTPR_SYNFIX | grep -F -- '-m hashlimit' >/dev/null
 for container in mtproto-proxy mtproto-web-relay mtproto-mask-caddy; do
     test "$(docker inspect -f '{{.State.Running}}' "$container")" = true
 done
@@ -196,12 +202,16 @@ done
 test "$(iptables -S INPUT | grep -c -- '-j MTPR_SYNFIX')" = 1
 iptables -S INPUT | grep -F -- '-A INPUT ! -i lo -p tcp' | grep -F -- '--dport 443' | grep -F -- '-j MTPR_SYNFIX' >/dev/null
 iptables -t mangle -S PREROUTING | grep -F -- '! -i lo' | grep -F -- '--set-xmark 0x400/' >/dev/null
-grep -F -- '-j MTPR_SYNFIX' /etc/iptables/rules.v4 >/dev/null
+PORT=443 bash "$INSTALL_DIR/setup_synfix.sh" --tcpmss true
+systemctl restart mtproto-tcpmss.service
+test "$(iptables -t mangle -S OUTPUT | grep -c -- '-j TCPMSS .*88')" = 1
+PORT=443 bash "$INSTALL_DIR/setup_synfix.sh" --tcpmss false
+test ! -f /etc/systemd/system/mtproto-tcpmss.service
 test ! -e /etc/systemd/system/nfqws-mtproto.service
 test ! -e /opt/zapret
 for snapshot in /etc/iptables/rules.v4 /etc/iptables/rules.v6; do
     if [[ -f "$snapshot" ]]; then
-        reject_config_pattern 'NFQUEUE|mtproto_zapret2' "$snapshot"
+        reject_config_pattern 'MTPR_SYNFIX|DOCKER|NFQUEUE|mtproto_zapret2' "$snapshot"
     fi
 done
 if [[ "$EXPECT_ZAPRET2" == true ]]; then
