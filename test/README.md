@@ -263,6 +263,9 @@ and report OOM ahead of a later producer failure. Further cases propagate lookup
 errors, reject empty results, and cancel/join a parked producer through Io events
 without sleeps, real DNS requests or resolver-file changes. Existing resolver
 preflight, preset-stop and separate WEB/getent regressions remain in place.
+Resolver fixtures cover Docker's systemd-resolved root search list for both
+HTTPS endpoints, absolute names and the ndots boundary. They also check that
+an active root suffix, malformed tokens and zero attempts still fail preflight.
 
 Candidate traversal regressions retain all 255/256/257 snapshot addresses in order,
 then check repeated exhaustion and empty replacement. Mask retries use an iterative
