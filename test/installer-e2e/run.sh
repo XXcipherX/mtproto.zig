@@ -195,9 +195,24 @@ done
 for container in mtproto-proxy mtproto-web-relay; do
     test "$(docker inspect -f '{{.Image}}' "$container")" = "$EXPECTED_IMAGE_ID"
 done
-for caddy_file in /etc/caddy/Caddyfile /etc/caddy/web/global.caddy /etc/caddy/web/site.caddy; do
+for caddy_file in /etc/caddy/Caddyfile /etc/caddy/web/{global,site,http}.caddy; do
     docker exec mtproto-mask-caddy caddy fmt --diff "$caddy_file" >/dev/null
 done
+
+challenge="$(mktemp /var/www/certbot/.well-known/acme-challenge/redirect-XXXXXX)"
+trap 'rm -f -- "$challenge"' EXIT
+printf 'acme-ok' > "$challenge"
+chmod 0644 "$challenge"
+for domain in mask.example.test web.example.test; do
+    http=(curl -sS --noproxy '*' --max-time 5 --resolve "$domain:80:127.0.0.1")
+    uri='/path/test?one=1&two=2'
+    result="$( "${http[@]}" -o /dev/null -w '%{http_code} %{redirect_url}' "http://$domain$uri")"
+    test "$result" = "308 https://$domain$uri"
+    result="$( "${http[@]}" -w ' %{http_code}' "http://$domain/.well-known/acme-challenge/${challenge##*/}")"
+    test "$result" = 'acme-ok 200'
+done
+test "$(curl -sS --noproxy '*' --max-time 5 -H 'Host: unknown.example.test' \
+    -o /dev/null -w '%{http_code}' http://127.0.0.1/)" = 404
 
 test "$(iptables -S INPUT | grep -c -- '-j MTPR_SYNFIX')" = 1
 iptables -S INPUT | grep -F -- '-A INPUT ! -i lo -p tcp' | grep -F -- '--dport 443' | grep -F -- '-j MTPR_SYNFIX' >/dev/null

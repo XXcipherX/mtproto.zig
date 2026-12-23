@@ -959,7 +959,7 @@ sudo env MASK_DOMAIN=proxy.example.com LE_EMAIL=admin@example.com \
 sudo systemctl restart mtproto-proxy
 ```
 
-The Caddy backend intentionally does not publish a site body. Only `/.well-known/acme-challenge/` on port `80` is served for Let's Encrypt; all other HTTP/HTTPS requests receive `404`. If another service already owns public `:80`, stop it before running `setup_masking.sh` so Caddy can serve the ACME challenge.
+On port `80`, Caddy serves `/.well-known/acme-challenge/` directly for Let's Encrypt. Other HTTP requests to the masking and enabled WEB domains receive a permanent `308` redirect to HTTPS on the same domain, preserving the path and query. Unknown hosts receive `404`. The HTTPS masking backend still returns `404`. On existing installations, rerun `setup_masking.sh` and then `setup_web.sh` if WEB is enabled.
 
 To enable IPv6 hopping, provide Cloudflare API credentials plus your routed `/64` prefix. The installer stores these values in root-owned `/opt/mtproto-proxy/env.sh` (`0600`) and installs a root cron job that invokes `ipv6-hop.sh` every five minutes. A rotation publishes the new AAAA once the local address is usable, then retains the previous address for its DNS TTL. If Cloudflare does not confirm the update, the next invocation retries the same address. The separate `ipv6-hop.sh --auto` mode also retries pending rotations and otherwise uses its handshake-timeout heuristic. Installers use cron. `DNS_NAME` defaults to the masking TLS domain when omitted.
 

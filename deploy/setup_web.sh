@@ -233,6 +233,8 @@ ensure_caddy_imports() {
         || fail "Caddy config is from an older installer. Rerun the latest setup_masking.sh, then setup_web.sh."
     grep -Fq 'import /etc/caddy/web/site.caddy' "$CADDYFILE" \
         || fail "Caddy WEB site import is missing. Rerun the latest setup_masking.sh first."
+    grep -Fq 'import /etc/caddy/web/http.caddy' "$CADDYFILE" \
+        || fail "Caddy WEB HTTP import is missing. Rerun the latest setup_masking.sh first."
 }
 
 validate_caddy() {
@@ -277,7 +279,7 @@ WEB_CADDY_WAS_ACTIVE=false
 WEB_PROXY_WAS_ACTIVE=false
 WEB_RELAY_WAS_ACTIVE=false
 WEB_RELAY_WAS_ENABLED=false
-WEB_FILES=("$CONFIG_FILE" "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
+WEB_FILES=("$CONFIG_FILE" "$CADDY_WEB_DIR"/{global,site,http}.caddy
     "$CADDY_WEB_DIR/cert/fullchain.pem" "$CADDY_WEB_DIR/cert/privkey.pem" "$WEB_RENEWAL_HOOK")
 
 snapshot_web() {
@@ -378,7 +380,7 @@ begin_web_candidate() {
     trap 'exit 143' TERM
     snapshot_web
     mkdir -p "$CADDY_WEB_DIR/cert"
-    touch "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
+    touch "$CADDY_WEB_DIR"/{global,site,http}.caddy
 }
 
 validate_proxy_config() {
@@ -394,6 +396,7 @@ if $REMOVE; then
     begin_web_candidate
     : > "$CADDY_WEB_DIR/global.caddy"
     : > "$CADDY_WEB_DIR/site.caddy"
+    : > "$CADDY_WEB_DIR/http.caddy"
     set_config_value web enabled false
     remove_config_key web only
     remove_config_key web web_only
@@ -636,6 +639,11 @@ servers ${TUNNEL_HOST_IP}:${WEB_TLS_PORT} {
 }
 EOF
 fi
+
+cat > "$CADDY_WEB_DIR/http.caddy" <<EOF
+@web host ${WEB_DOMAIN}
+redir @web https://${WEB_DOMAIN}{uri} 308
+EOF
 
 cat > "$CADDY_WEB_DIR/site.caddy" <<EOF
 https://${WEB_DOMAIN}:${WEB_TLS_PORT} {

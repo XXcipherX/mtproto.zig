@@ -11,7 +11,8 @@ decrypted intermediate frame in each direction, including across TLS records.
 `installer-e2e/run.sh` boots a privileged, isolated systemd container with its
 own Docker daemon, exercises the real Docker Compose installer and verifies
 the generated config, Caddy-only topology, WEB relay, service health, HTTPS
-masking, SYN pacing, optional zapret2, persisted SYNFIX rules, and
+masking, HTTP 308 redirects for both domains, HTTP-01 file delivery,
+unknown-host 404 responses, SYN pacing, optional zapret2, persisted SYNFIX rules, and
 reinstall idempotency.
 GitHub Actions runs the scenario on Debian 12/13 and Ubuntu 24.04/26.04.
 

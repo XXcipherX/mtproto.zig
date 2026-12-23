@@ -5,8 +5,8 @@
 # Public :443 stays owned by mtproto-proxy. Regular HTTPS browsers and active
 # probers that do not present a valid MTProto secret are relayed by the proxy to
 # this local Caddy backend on 127.0.0.1:8443. Use your own domain here: its DNS A
-# record should point to the same VPS. The masking backend returns 404 for all
-# non-ACME requests; valid MTProto clients never reach Caddy.
+# record should point to the same VPS. HTTP redirects to HTTPS except for
+# ACME. The HTTPS backend returns 404. Valid MTProto clients never reach Caddy.
 #
 # Usage:
 #   sudo env MASK_DOMAIN=proxy.example.com bash deploy/setup_masking.sh
@@ -410,14 +410,21 @@ disable_legacy_host_caddy_service() {
 write_caddy_config() {
     local cert_ready="$1"
     local bind_line=$'\tbind 127.0.0.1'
+    local public_port https_host="$TLS_DOMAIN"
+    public_port="$(read_config_value server port 443)"
+    public_port="${public_port%%;*}"
+    public_port="${public_port//[[:space:]]/}"
+    [[ "$public_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$public_port > 0 && 10#$public_port <= 65535 )) \
+        || fail "Invalid [server].port for HTTPS redirect"
+    if (( 10#$public_port != 443 )); then https_host+=":$public_port"; fi
 
     if [[ -n "$TUNNEL_HOST_IP" && "$cert_ready" == "1" ]]; then
         bind_line=$'\tbind 127.0.0.1 '"${TUNNEL_HOST_IP}"
     fi
 
     mkdir -p "$(dirname "$CADDYFILE")" "$CADDY_WEB_DIR"
-    touch "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
-    chmod 0644 "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy"
+    touch "$CADDY_WEB_DIR"/{global,site,http}.caddy
+    chmod 0644 "$CADDY_WEB_DIR"/{global,site,http}.caddy
     MASK_CADDY_TEMP="$(mktemp "${CADDYFILE}.XXXXXX")"
     cat > "$MASK_CADDY_TEMP" << CADDYEOF
 # mtproto-proxy Caddy backend.
@@ -451,7 +458,12 @@ http://:80 {
 	handle /.well-known/acme-challenge/* {
 		file_server
 	}
-	respond 404
+	handle {
+		@mask host ${TLS_DOMAIN}
+		redir @mask https://${https_host}{uri} 308
+		import /etc/caddy/web/http.caddy
+		respond 404
+	}
 }
 CADDYEOF
 
@@ -616,7 +628,7 @@ MASK_CADDY_TOUCHED=false
 MASK_CADDY_WAS_ACTIVE=false
 MASK_CADDY_WAS_ENABLED=false
 MASK_FILES=("$CADDYFILE" "$CONFIG_FILE" "${CERT_DIR}/cert.pem" "${CERT_DIR}/key.pem" "$MASK_RENEWAL_HOOK"
-    "$CADDY_WEB_DIR/global.caddy" "$CADDY_WEB_DIR/site.caddy")
+    "$CADDY_WEB_DIR"/{global,site,http}.caddy)
 
 snapshot_masking() {
     local i path

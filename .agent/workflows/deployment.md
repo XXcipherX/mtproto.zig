@@ -347,7 +347,7 @@ Self-domain masking notes:
 - Preferred setup is `MASK_DOMAIN=proxy.example.com`, with DNS `A` pointing to the VPS.
 - Public `:443` stays owned by `mtproto-proxy`; Caddy listens on `127.0.0.1:8443` and returns 404 for non-proxy requests.
 - Public `:80` must be reachable for Let's Encrypt HTTP-01 unless the operator provisions certificates manually.
-- `setup_masking.sh` requires Caddy 2.10+ for `x25519mlkem768`, uses public `:80` for ACME HTTP-01, and configures all non-ACME HTTP/HTTPS requests to return 404.
+- `setup_masking.sh` requires Caddy 2.10+ for `x25519mlkem768`. On `:80` keep ACME HTTP-01 ahead of the 308 redirects for the masking and enabled WEB domains. Preserve `{uri}`, use configured hostnames and keep unknown hosts and HTTPS masking at 404. Include `web/http.caddy` in rollback and clear it on WEB removal.
 - `setup_masking.sh` installs a Let's Encrypt renewal hook that reloads the host Caddy service or recreates the Compose Caddy service after certificate renewal.
 - `setup_web.sh` obtains a separate certificate for `[web].domain`, validates the combined Caddy configuration before activation, and installs a renewal hook for the WEB certificate.
 - Masking setup keeps the existing HTTPS listener during ACME when its HTTP-01 webroot already works. It validates Caddy before reload and requires a local HTTPS 404 before committing. On failure, it restores the previous managed files and Caddy service state under the maintenance lock.
